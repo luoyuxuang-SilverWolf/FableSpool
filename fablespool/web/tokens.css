@@ -1,0 +1,43 @@
+@font-face {
+  font-family: "IBM Plex Sans";
+  src: url("/plex-sans.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("/plex-mono.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+:root {
+  color-scheme: dark;
+  --bg: #0f0f0f;
+  --surface: #1a1a1a;
+  --surface-low: #141414;
+  --surface-raise: #242424;
+  --ink: #fff;
+  --ink-soft: #dddcd8;
+  --muted: #aaa9a5;
+  --line: #353532;
+  --line-strong: #575650;
+  --action: #dafa9c;
+  --action-ink: #202816;
+  --action-wash: #25301e;
+  --error: #ffb197;
+  --scene: #191917;
+  --scene-light: #30281e;
+  --scene-grid: #c0b18b20;
+  --image-shadow: #000a;
+  --transparent: transparent;
+  --font-body: "IBM Plex Sans", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+  --r-sm: 7px;
+  --r-md: 12px;
+  --r-lg: 16px;
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --wrap: 1536px;
+  --gutter: clamp(16px, 3.6vw, 56px);
+}

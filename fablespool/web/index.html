@@ -1,0 +1,373 @@
+<!doctype html>
+<html lang="zh-CN" data-type="software" data-radius="soft" data-buttons="solid">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="FableSpool Agent 3D 模型生产工作台，管理高精度模型任务、质量检查和资产导出。">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0f0f0f">
+  <meta name="page-type" content="software">
+  <meta name="site-kind" content="software">
+  <meta property="og:title" content="FableSpool · 3D 模型生产">
+  <meta property="og:description" content="从参考图、尺寸和质量要求自动生成完整的 3D 资产。">
+  <title>FableSpool 模型生产工作台</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/motion.css">
+  <script>document.documentElement.classList.add('m-enter');setTimeout(()=>document.documentElement.classList.add('m-enter-done'),700)</script>
+  <script src="/motion.js" type="module"></script>
+  <script src="/client.js" defer></script>
+  <script src="/app.js" defer></script>
+  <script src="/settings.js" defer></script>
+  <script src="/local-models.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到工作台</a>
+  <header class="mast workbench-mast">
+    <div class="wrap mast-inner">
+      <div class="mast-brand hero" data-enter>
+        <a class="wordmark" href="/" aria-label="FableSpool 首页"><span class="brand-mark" aria-hidden="true"></span>FableSpool</a>
+        <h1 class="mast-title" id="workbench-title" data-enter-whole>3D 模型生产</h1>
+      </div>
+      <div class="mast-info">
+        <span class="mast-note" id="connection" role="status" data-state="loading">正在连接本机</span>
+        <button type="button" class="btn btn--secondary" id="jump-to-runs" aria-haspopup="dialog" aria-controls="runs-dialog">查看运行记录</button>
+        <a id="extensions-link" class="extension-link" href="/extensions">拓展功能</a>
+        <button type="button" class="btn btn--secondary" id="open-settings" aria-haspopup="dialog" aria-controls="cloud-settings" disabled>设置</button>
+      </div>
+    </div>
+  </header>
+  <main id="main" aria-labelledby="workbench-title">
+    <div class="wrap">
+    <div class="workbench">
+      <section aria-labelledby="create-heading" class="panel compose">
+        <div class="section-bar"><h2 id="create-heading">新建任务</h2><button type="button" class="btn btn--secondary text-button" id="clear-case">清空案例</button></div>
+        <!-- shared:create -->
+        <form id="create">
+          <fieldset>
+            <legend>执行模式</legend>
+            <div class="mode-switch">
+              <label><input type="radio" name="mode" value="local" checked><span>本地模式</span></label>
+              <label><input type="radio" name="mode" value="cloud_api"><span>API 模式</span></label>
+            </div>
+          </fieldset>
+          <div class="form-grid">
+            <label>任务名称<input name="title" maxlength="100" placeholder="例如：银狼胸像" required></label>
+            <label>任务类型<select name="kind"><option value="figurine">角色手办</option><option value="dimension">尺寸件</option></select></label>
+            <label class="full" id="local-model-field" hidden>本地几何模型
+              <select name="local_model" disabled aria-describedby="local-model-note"></select>
+              <small id="local-model-note" class="field-note"></small>
+            </label>
+            <label id="quality-preset-field" hidden>生成精度
+              <select name="quality_preset"><option value="precision">高精度</option><option value="standard">标准</option></select>
+            </label>
+            <label id="delivery-field" hidden>交付用途
+              <select name="delivery"><option value="print">3D 打印</option><option value="digital">完整数字资产</option></select>
+            </label>
+            <p id="precision-note" class="full field-note" hidden>串行比较三个候选。左右以面向模型正面时的视角为准，各图请保持同一姿态。</p>
+            <label class="full" id="cloud-model-field" hidden>API 几何模型<select name="cloud_model" disabled>
+              <option value="">按设置选择</option>
+              <optgroup label="Tripo"><option value="tripo-h3.1">Tripo H3.1 高精度白模</option></optgroup>
+              <optgroup label="Meshy"><option value="meshy-7.1">Meshy 7.1 Ultra 2K</option></optgroup>
+              <optgroup label="腾讯 TokenHub">
+              <option value="hy-3d-3.0">HY‑3D 3.0 单图</option>
+              <option value="hy-3d-3.1">HY‑3D 3.1 单图</option>
+              <option value="hy-3d-3.1-multiview">HY‑3D 3.1 原生多视角</option>
+              </optgroup>
+            </select></label>
+            <label class="full">质量要求<textarea name="description" rows="3" maxlength="3000" placeholder="例如：保留镜框和发束轮廓，模型闭合，使用胸像绑定" required></textarea></label>
+          </div>
+          <!-- shared:references -->
+          <fieldset id="reference-fields">
+            <legend>参考图</legend>
+            <p class="help">拖放或选择 PNG、JPEG 图片，每张最大 5 MiB。</p>
+            <div class="reference-grid">
+              <div class="reference-slot" data-view="front">
+                <label><input type="file" name="front" accept="image/png,image/jpeg" aria-label="选择正面参考图" required><span class="reference-preview" aria-hidden="true">＋</span><span class="reference-label"><strong>正面</strong><small id="front-name">选择正面参考图</small></span></label>
+                <button type="button" class="reference-remove" aria-label="移除正面参考图" hidden>×</button>
+              </div>
+              <div id="extra-views" class="reference-grid-extra">
+              <div class="reference-slot" data-view="left">
+                <label><input type="file" name="left" accept="image/png,image/jpeg" aria-label="选择左侧参考图"><span class="reference-preview" aria-hidden="true">＋</span><span class="reference-label"><strong>左侧</strong><small>可选</small></span></label>
+                <button type="button" class="reference-remove" aria-label="移除左侧参考图" hidden>×</button>
+              </div>
+              <div class="reference-slot" data-view="back">
+                <label><input type="file" name="back" accept="image/png,image/jpeg" aria-label="选择背面参考图"><span class="reference-preview" aria-hidden="true">＋</span><span class="reference-label"><strong>背面</strong><small>可选</small></span></label>
+                <button type="button" class="reference-remove" aria-label="移除背面参考图" hidden>×</button>
+              </div>
+              <div class="reference-slot" data-view="right">
+                <label><input type="file" name="right" accept="image/png,image/jpeg" aria-label="选择右侧参考图"><span class="reference-preview" aria-hidden="true">＋</span><span class="reference-label"><strong>右侧</strong><small>可选</small></span></label>
+                <button type="button" class="reference-remove" aria-label="移除右侧参考图" hidden>×</button>
+              </div>
+              </div>
+            </div>
+            <p id="reference-error" class="detail-error" role="status"></p>
+          </fieldset>
+          <!-- /shared:references -->
+          <fieldset id="cloud-view-links" hidden>
+            <legend>侧背参考图地址</legend>
+            <p class="field-note">至少填写一个腾讯服务可读取的 HTTPS 图片地址。可在上方补交对应本地文件供纹理阶段使用。</p>
+            <label>左侧地址<input type="url" name="left_url" maxlength="4096" placeholder="https://…/left.png" disabled></label>
+            <label>背面地址<input type="url" name="back_url" maxlength="4096" placeholder="https://…/back.png" disabled></label>
+            <label>右侧地址<input type="url" name="right_url" maxlength="4096" placeholder="https://…/right.png" disabled></label>
+          </fieldset>
+          <fieldset class="size-fields">
+            <legend>模型尺寸</legend>
+            <div class="form-grid">
+              <label>高度 mm<input name="height_mm" type="number" min="2" max="10000" step="0.01" value="100" required></label>
+              <label>尺寸公差 mm<input name="tolerance_mm" type="number" min="0.01" max="10" step="0.01" value="0.10" required></label>
+              <div class="form-grid full" id="dimension-fields" hidden>
+                <label>长 mm<input name="length_mm" type="number" min="1" max="10000" step="0.01" value="40" required disabled></label>
+                <label>宽 mm<input name="width_mm" type="number" min="1" max="10000" step="0.01" value="30" required disabled></label>
+                <label><span>中心通孔 mm <small>0 为无孔</small></span><input name="hole_mm" type="number" min="0" max="10000" step="0.01" value="0" required disabled></label>
+              </div>
+              <details class="more full" id="figurine-envelope">
+                <summary>指定模型的长和宽</summary>
+                <div class="form-grid extra-fields">
+                  <label>长 mm <input name="figurine_length" type="number" min="1" max="10000" step="0.01" placeholder="随模型比例"></label>
+                  <label>宽 mm <input name="figurine_width" type="number" min="1" max="10000" step="0.01" placeholder="随模型比例"></label>
+                </div>
+              </details>
+            </div>
+          </fieldset>
+          <fieldset class="cloud-consent" id="consent" hidden>
+            <legend>云端发送确认</legend>
+            <p id="outbound"></p>
+            <label class="check"><input type="checkbox" name="cloud_confirmed" disabled> 确认上传所列内容，并接受可能产生的服务费用。</label>
+          </fieldset>
+          <div class="form-actions"><button id="draft-environment" class="btn btn--secondary draft-environment" type="button">运行环境</button><button id="start-task" class="btn btn--primary primary" type="submit" disabled>开始任务</button><p id="create-message" role="status"></p></div>
+          <noscript><p>请启用 JavaScript 后创建任务或查看历史。</p></noscript>
+        </form>
+        <!-- /shared:create -->
+      </section>
+      <div class="inspection">
+        <section id="task-feedback" class="panel task-feedback" aria-label="任务状态" hidden></section>
+        <section class="panel inspector app-frame" aria-labelledby="preview-heading">
+          <div class="section-bar inspector-heading"><h2 id="preview-heading" tabindex="-1">模型视窗</h2><span class="view-tag" id="view-label">等待资产</span></div>
+          <div class="viewport" data-enter-media>
+            <div class="model-media" id="model-media">
+              <div class="empty-model"><span class="empty-model-mark" aria-hidden="true"></span><p>任务生成后在此查看模型</p></div>
+            </div>
+            <template id="sample-view"><div class="empty-model"><span class="empty-model-mark" aria-hidden="true"></span><p>任务生成后在此查看模型</p></div></template>
+          </div>
+          <div class="inspector-footer">
+            <div id="view-select" class="view-select" aria-label="模型视图" role="group" hidden></div>
+            <button id="material-toggle" type="button" class="btn btn--secondary" aria-pressed="false" hidden>查看原材质</button>
+            <p id="view-context">选择任务查看模型预览。</p>
+          </div>
+        </section>
+        <!-- shared:workflow -->
+        <section class="panel workflow" aria-labelledby="workflow-heading">
+          <div class="section-bar workflow-bar">
+            <div class="workflow-title">
+              <h2 id="workflow-heading">模型生产流程</h2>
+              <div id="run-telemetry" class="run-metrics" hidden>
+                <div><label for="run-progress">完成度</label><strong id="run-percent">0%</strong></div>
+                <div><span>运行用时</span><time id="run-elapsed">00:00</time></div>
+                <div id="run-recovery" hidden><span>自动修复</span><strong id="run-attempts">0 / 3</strong></div>
+              </div>
+            </div>
+            <span id="workflow-state" class="muted">未选择任务</span>
+          </div>
+          <progress id="run-progress" class="workflow-progress" max="100" value="0" hidden></progress>
+          <ol id="workflow-steps" class="steps" aria-label="模型生产阶段" hidden></ol>
+        </section>
+        <!-- /shared:workflow -->
+        <div id="details" aria-label="任务详情" hidden></div>
+      </div>
+      <aside class="workbench-side" aria-label="运行监控">
+        <section class="panel log-panel" aria-labelledby="run-log-heading">
+          <div class="section-bar"><h2 id="run-log-heading">实时日志</h2></div>
+          <ol id="run-log" class="run-log" role="log" aria-relevant="additions" aria-labelledby="run-log-heading" tabindex="0"></ol>
+          <p id="run-log-empty" class="muted">选择任务查看实时日志。</p>
+        </section>
+        <!-- shared:environment -->
+        <section class="panel environment" aria-labelledby="environment-heading">
+          <div class="section-bar"><h2 id="environment-heading">运行配置</h2><span id="config-mode" class="muted">本地模式</span></div>
+          <dl class="config-list">
+            <div><dt>规划</dt><dd id="config-plan">读取中</dd></div>
+            <div><dt>几何</dt><dd id="config-geometry">读取中</dd></div>
+            <div><dt>建模软件</dt><dd id="config-tool">读取中</dd></div>
+          </dl>
+          <p class="help" id="models"></p>
+          <div class="diagnostics">
+            <button class="btn btn--secondary" type="button" id="check-environment" disabled>检查环境</button>
+            <p class="help" id="environment-message" role="status"></p>
+            <p class="help environment-effective-paths" id="environment-effective-paths" hidden></p>
+            <ul class="diagnostic-results" id="environment-results" aria-label="环境检查结果" hidden></ul>
+          </div>
+        </section>
+        <!-- /shared:environment -->
+      </aside>
+    </div>
+    </div>
+  </main>
+  <dialog id="runs-dialog" class="runs-dialog panel" aria-labelledby="queue-heading">
+    <div class="section-bar">
+      <h2 id="queue-heading">运行记录</h2>
+      <div class="dialog-actions">
+        <button class="btn btn--secondary" id="refresh" type="button">刷新</button>
+        <button class="btn btn--secondary" id="close-runs" type="button" autofocus>关闭</button>
+      </div>
+    </div>
+    <input id="queue-search" type="search" aria-label="搜索任务" placeholder="搜索标题、模型或状态">
+    <div class="queue-filters"><select id="queue-filter" aria-label="任务状态"><option value="all">全部状态</option><option value="active">进行中</option><option value="attention">需处理</option><option value="done">已完成</option></select></div>
+    <div id="queue-body" aria-busy="true"><p class="empty">正在读取运行记录。</p></div>
+    <nav class="queue-pages" aria-label="任务列表分页"><button id="queue-prev" type="button" class="btn btn--secondary" disabled>上一页</button><button id="queue-next" type="button" class="btn btn--secondary" disabled>下一页</button></nav>
+  </dialog>
+  <!-- shared:settings -->
+  <dialog id="cloud-settings" class="settings-dialog panel" aria-labelledby="settings-title">
+    <header class="section-bar settings-bar">
+      <h2 id="settings-title">设置</h2>
+      <button type="button" class="btn btn--secondary settings-close" id="close-settings" aria-label="关闭设置" autofocus><span aria-hidden="true">×</span></button>
+    </header>
+    <div class="settings-layout">
+      <div class="settings-nav" id="settings-nav" role="tablist" aria-label="设置分类" aria-orientation="vertical">
+        <button type="button" role="tab" id="settings-models-tab" aria-controls="settings-models" aria-selected="true">模型</button>
+        <button type="button" role="tab" id="settings-history-tab" aria-controls="settings-history" aria-selected="false" tabindex="-1">保存记录</button>
+      </div>
+      <div class="settings-body" id="settings-body">
+        <section id="settings-models" class="settings-section" role="tabpanel" aria-labelledby="settings-models-tab">
+          <header class="settings-section-heading"><h3>模型</h3></header>
+          <div class="model-tabs" id="model-tabs" role="tablist" aria-label="模型类型">
+            <button type="button" role="tab" id="model-api-tab" aria-controls="model-api-panel" aria-selected="true">API 服务</button>
+            <button type="button" role="tab" id="model-local-tab" aria-controls="model-local-panel" aria-selected="false" tabindex="-1">本地模型</button>
+          </div>
+          <section id="model-api-panel" role="tabpanel" aria-labelledby="model-api-tab" class="model-subpanel">
+            <p class="help">选择服务商，编辑 API 凭据或测试连接。</p>
+          <!-- shared:providers -->
+          <div class="settings-providers">
+            <article class="settings-provider">
+              <div class="settings-provider-row">
+                <div class="settings-provider-caption"><h4 id="dashscope-title">阿里云百炼</h4><p class="help">Agent 规划</p></div>
+                <span class="provider-state">读取中</span>
+                <button class="btn btn--secondary provider-edit" type="button" aria-label="编辑 阿里云百炼" aria-controls="dashscope-settings" aria-expanded="false" disabled>编辑</button>
+              </div>
+              <form id="dashscope-settings" class="provider-settings" data-provider="dashscope" method="post" autocomplete="off" aria-labelledby="dashscope-title" hidden>
+                <a class="provider-console-link" href="https://bailian.console.aliyun.com/cn-beijing/model/settings/api-key" target="_blank" rel="noopener noreferrer">获取 API Key<span aria-hidden="true"> ↗</span><span class="visually-hidden">（在新标签页打开）</span></a>
+                <fieldset class="settings-fields">
+                  <label>API Key<input name="ali_key" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></label>
+                  <label>Base URL<input name="ali_url" type="url" maxlength="512" spellcheck="false" required></label>
+                  <label>规划模型<input name="ali_model" maxlength="128" spellcheck="false" required></label>
+                </fieldset>
+                <div class="settings-actions">
+                  <button class="btn btn--primary" type="submit" value="save">保存百炼设置</button>
+                  <button class="btn btn--secondary" type="submit" value="test">测试百炼连接</button>
+                </div>
+                <p class="help settings-status" role="status"></p>
+              </form>
+            </article>
+            <article class="settings-provider">
+              <div class="settings-provider-row">
+                <div class="settings-provider-caption"><h4 id="tokenhub-title">腾讯 TokenHub</h4><p class="help">几何生成</p></div>
+                <span class="provider-state">读取中</span>
+                <button class="btn btn--secondary provider-edit" type="button" aria-label="编辑 腾讯 TokenHub" aria-controls="tokenhub-settings" aria-expanded="false" disabled>编辑</button>
+              </div>
+              <form id="tokenhub-settings" class="provider-settings" data-provider="tokenhub" method="post" autocomplete="off" aria-labelledby="tokenhub-title" hidden>
+                <a class="provider-console-link" href="https://console.cloud.tencent.com/tokenhub/apikey?regionId=1" target="_blank" rel="noopener noreferrer">获取 API Key<span aria-hidden="true"> ↗</span><span class="visually-hidden">（在新标签页打开）</span></a>
+                <fieldset class="settings-fields">
+                  <label>TokenHub API Key<input name="tokenhub_key" type="password" autocomplete="new-password" maxlength="512" spellcheck="false" aria-describedby="tokenhub-help"></label>
+                  <p class="help" id="tokenhub-help">在广州地域创建按量付费 API Key，并授权 HY‑3D 模型。</p>
+                  <div class="form-grid">
+                    <label>模型<select name="tokenhub_model"><option value="hy-3d-3.1">HY‑3D 3.1</option><option value="hy-3d-3.0">HY‑3D 3.0</option></select></label>
+                    <label>目标面数<input name="tokenhub_face_count" type="number" min="3000" max="1500000" step="1" required></label>
+                  </div>
+                </fieldset>
+                <div class="settings-actions">
+                  <button class="btn btn--primary" type="submit" value="save">保存 TokenHub 设置</button>
+                  <button class="btn btn--secondary" type="submit" value="test">测试 TokenHub 连接</button>
+                </div>
+                <p class="help settings-status" role="status"></p>
+              </form>
+            </article>
+            <article class="settings-provider">
+              <div class="settings-provider-row">
+                <div class="settings-provider-caption"><h4 id="tripo-title">Tripo 中国站</h4><p class="help">H3.1 单图与多视角几何生成</p></div>
+                <span class="provider-state">读取中</span>
+                <button class="btn btn--secondary provider-edit" type="button" aria-label="编辑 Tripo 中国站" aria-controls="tripo-settings" aria-expanded="false" disabled>编辑</button>
+              </div>
+              <form id="tripo-settings" class="provider-settings" data-provider="tripo" method="post" autocomplete="off" aria-labelledby="tripo-title" hidden>
+                <a class="provider-console-link" href="https://developers.tripo3d.com/en/keys" target="_blank" rel="noopener noreferrer">获取 API Key<span aria-hidden="true"> ↗</span><span class="visually-hidden">（在新标签页打开）</span></a>
+                <fieldset class="settings-fields">
+                  <label>Tripo API Key<input name="tripo_key" type="password" autocomplete="new-password" maxlength="512" spellcheck="false" aria-describedby="tripo-help"></label>
+                  <p class="help" id="tripo-help">填写中国站开发者 API Key。生成按积分计费，连接测试只查询余额。</p>
+                </fieldset>
+                <div class="settings-actions">
+                  <button class="btn btn--primary" type="submit" value="save">保存 Tripo 设置</button>
+                  <button class="btn btn--secondary" type="submit" value="test">测试 Tripo 连接</button>
+                </div>
+                <p class="help settings-status" role="status"></p>
+              </form>
+            </article>
+            <article class="settings-provider">
+              <div class="settings-provider-row">
+                <div class="settings-provider-caption"><h4 id="meshy-title">Meshy</h4><p class="help">多视角几何生成</p></div>
+                <span class="provider-state">读取中</span>
+                <button class="btn btn--secondary provider-edit" type="button" aria-label="编辑 Meshy" aria-controls="meshy-settings" aria-expanded="false" disabled>编辑</button>
+              </div>
+              <form id="meshy-settings" class="provider-settings" data-provider="meshy" method="post" autocomplete="off" aria-labelledby="meshy-title" hidden>
+                <a class="provider-console-link" href="https://www.meshy.ai/developers/keys" target="_blank" rel="noopener noreferrer">获取 API Key<span aria-hidden="true"> ↗</span><span class="visually-hidden">（在新标签页打开）</span></a>
+                <fieldset class="settings-fields">
+                  <label>Meshy API Key<input name="meshy_key" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></label>
+                  <p class="help">生成使用 Meshy API 积分。连接测试查询余额。</p>
+                </fieldset>
+                <div class="settings-actions">
+                  <button class="btn btn--primary" type="submit" value="save">保存 Meshy 设置</button>
+                  <button class="btn btn--secondary" type="submit" value="test">测试 Meshy 连接</button>
+                </div>
+                <p class="help settings-status" role="status"></p>
+              </form>
+            </article>
+            <article class="settings-provider">
+              <div class="settings-provider-row">
+                <div class="settings-provider-caption"><h4 id="tencent-title">腾讯混元原接口</h4><p class="help">几何生成</p></div>
+                <span class="provider-state">读取中</span>
+                <button class="btn btn--secondary provider-edit" type="button" aria-label="编辑 腾讯混元原接口" aria-controls="tencent-settings" aria-expanded="false" disabled>编辑</button>
+              </div>
+              <form id="tencent-settings" class="provider-settings" data-provider="tencent" method="post" autocomplete="off" aria-labelledby="tencent-title" hidden>
+                <a class="provider-console-link" href="https://console.cloud.tencent.com/cam/capi" target="_blank" rel="noopener noreferrer">获取 API 密钥<span aria-hidden="true"> ↗</span><span class="visually-hidden">（在新标签页打开）</span></a>
+                <fieldset class="settings-fields">
+                  <label>SecretId<input name="tencent_id" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></label>
+                  <label>SecretKey<input name="tencent_key" type="password" autocomplete="new-password" maxlength="512" spellcheck="false"></label>
+                  <label>地域<input name="tencent_region" placeholder="例如 ap-guangzhou" maxlength="40" spellcheck="false" required></label>
+                  <div class="form-grid">
+                    <label>模型版本<select name="tencent_model"><option value="3.1">3.1</option><option value="3.0">3.0</option></select></label>
+                    <label>目标面数<input name="face_count" type="number" min="3000" max="1500000" step="1" required></label>
+                  </div>
+                </fieldset>
+                <div class="settings-actions">
+                  <button class="btn btn--primary" type="submit" value="save">保存混元设置</button>
+                  <button class="btn btn--secondary" type="submit" value="test">测试混元连接</button>
+                </div>
+                <p class="help settings-status" role="status"></p>
+              </form>
+            </article>
+          </div>
+          <!-- /shared:providers -->
+          </section>
+          <section id="model-local-panel" role="tabpanel" aria-labelledby="model-local-tab" class="model-subpanel" hidden>
+            <!-- shared:localmodels -->
+            <div class="model-controls">
+              <label>下载来源<select id="model-source"></select></label>
+            </div>
+            <p id="model-download-message" class="help" role="status"></p>
+            <ul id="local-models-list" class="model-list"></ul>
+            <!-- /shared:localmodels -->
+          </section>
+        </section>
+        <!-- shared:settingshistory -->
+        <section id="settings-history" class="settings-section" role="tabpanel" aria-labelledby="settings-history-tab" tabindex="0" hidden>
+          <header class="settings-section-heading">
+            <h3>保存记录</h3>
+            <p class="help">展开记录可查看当时保存的配置，包括 API 密钥。</p>
+          </header>
+          <p id="settings-history-message" class="help" role="status"></p>
+          <ul id="settings-history-list" class="settings-history-list"></ul>
+        </section>
+        <!-- /shared:settingshistory -->
+      </div>
+    </div>
+    <p class="help settings-storage" id="settings-storage" role="status"></p>
+  </dialog>
+  <!-- /shared:settings -->
+</body>
+</html>

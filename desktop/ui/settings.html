@@ -1,0 +1,114 @@
+<dialog id="cloud-settings" class="settings-dialog panel" aria-labelledby="settings-title" data-provider-workspace>
+  <div class="settings-layout">
+    <div class="preferences-navigation">
+      <header class="preferences-nav-header">
+        <h2 id="settings-title">设置</h2>
+        <button id="toggle-settings-search" type="button" aria-label="搜索设置" aria-expanded="false" aria-controls="settings-search"><span class="desktop-search-mark" aria-hidden="true"></span></button>
+      </header>
+      <input type="search" id="settings-search" placeholder="搜索设置" aria-label="搜索设置栏目" hidden>
+      <div class="settings-nav" id="settings-nav" role="tablist" aria-label="设置分类" aria-orientation="vertical">
+        <p class="preferences-group" aria-hidden="true">模型</p>
+        <button type="button" role="tab" id="settings-services-tab" aria-controls="settings-services" aria-selected="true"><span aria-hidden="true">◇</span>模型服务</button>
+        <button type="button" role="tab" id="settings-defaults-tab" aria-controls="settings-defaults" aria-selected="false" tabindex="-1"><span aria-hidden="true">◫</span>默认模型</button>
+        <button type="button" role="tab" id="settings-local-tab" aria-controls="model-local-panel" aria-selected="false" tabindex="-1"><span aria-hidden="true">↓</span>本地模型</button>
+        <p class="preferences-group" aria-hidden="true">偏好</p>
+        <button type="button" role="tab" id="settings-general-tab" aria-controls="settings-general" aria-selected="false" tabindex="-1"><span aria-hidden="true">≡</span>通用</button>
+        <button type="button" role="tab" id="settings-appearance-tab" aria-controls="settings-appearance" aria-selected="false" tabindex="-1"><span aria-hidden="true">◐</span>外观</button>
+        <p class="preferences-group" aria-hidden="true">维护</p>
+        <button type="button" role="tab" id="settings-history-tab" aria-controls="settings-history" aria-selected="false" tabindex="-1"><span aria-hidden="true">◷</span>保存记录</button>
+      </div>
+      <p id="settings-search-empty" class="help" hidden>没有匹配的设置。</p>
+    </div>
+    <div class="settings-body" id="settings-body">
+      <section id="settings-services" class="settings-section" role="tabpanel" aria-labelledby="settings-services-tab">
+        <div class="service-browser">
+          <div class="service-list-column">
+            <label class="visually-hidden" for="service-search">搜索服务商</label>
+            <input type="search" id="service-search" placeholder="搜索模型服务">
+            <nav id="service-list" aria-label="模型服务商"></nav>
+            <p id="service-empty" class="help" hidden>没有匹配的模型服务。</p>
+          </div>
+          <div class="service-details">
+            {{providers}}
+            <p class="help settings-storage" id="settings-storage" role="status"></p>
+          </div>
+        </div>
+      </section>
+      <section id="settings-defaults" class="settings-section" role="tabpanel" aria-labelledby="settings-defaults-tab" hidden>
+        <h3 class="preferences-page-title">默认模型</h3>
+        <section class="preferences-card">
+          <h4>几何生成</h4>
+          <label class="preferences-row"><span>本地模型</span><select id="preferred-local" data-preference="localModel"><option value="">使用引擎默认模型</option></select></label>
+          <label class="preferences-row"><span>API 模型</span><select id="preferred-cloud" data-preference="cloudModel"></select></label>
+          <p class="help">默认模型用于新建的手办任务，可以在提交前修改。</p>
+        </section>
+      </section>
+      <section id="model-local-panel" class="settings-section" role="tabpanel" aria-labelledby="settings-local-tab" hidden>
+        <header class="settings-section-heading"><h3 class="preferences-page-title">本地模型</h3></header>
+        {{localmodels}}
+      </section>
+      <section id="settings-general" class="settings-section" role="tabpanel" aria-labelledby="settings-general-tab" hidden>
+        <h3 class="preferences-page-title">通用</h3>
+        <section class="preferences-card">
+          <h4>启动与任务</h4>
+          <label class="preferences-row"><span>启动时恢复上次查看的任务</span><input class="preferences-switch" type="checkbox" role="switch" data-preference="restoreTask"></label>
+          <label class="preferences-row"><span>默认执行模式</span><select data-preference="mode"><option value="local">本地模式</option><option value="cloud_api">API 模式</option></select></label>
+          <label class="preferences-row"><span>默认任务类型</span><select data-preference="kind"><option value="figurine">角色手办</option><option value="dimension">尺寸件</option></select></label>
+        </section>
+        <section class="preferences-card">
+          <h4>生产视图</h4>
+          <label class="preferences-row"><span>自动跟随最新日志</span><input class="preferences-switch" type="checkbox" role="switch" data-preference="followLog"></label>
+          <label class="preferences-row"><span>资产输出后自动切换至资产页</span><input class="preferences-switch" type="checkbox" role="switch" data-preference="showAssets"></label>
+        </section>
+      </section>
+      <section id="settings-appearance" class="settings-section" role="tabpanel" aria-labelledby="settings-appearance-tab" hidden>
+        <h3 class="preferences-page-title">外观</h3>
+        <section class="preferences-card">
+          <h4>主题</h4>
+          <div class="theme-options" role="group" aria-label="窗口主题">
+            <button type="button" data-theme-choice="dark" aria-pressed="true"><span class="theme-swatch theme-dark" aria-hidden="true"></span>深色</button>
+            <button type="button" data-theme-choice="light" aria-pressed="false"><span class="theme-swatch theme-light" aria-hidden="true"></span>浅色</button>
+            <button type="button" data-theme-choice="system" aria-pressed="false"><span class="theme-swatch theme-system" aria-hidden="true"></span>跟随系统</button>
+          </div>
+          <div class="preferences-row">
+            <label for="theme-accent">强调色</label>
+            <div class="accent-options">
+              <button type="button" class="accent-preset" title="绿色" aria-label="绿色" data-accent-choice="#00b96b" style="--swatch:#00b96b"></button>
+              <button type="button" class="accent-preset" title="红色" aria-label="红色" data-accent-choice="#ef5350" style="--swatch:#ef5350"></button>
+              <button type="button" class="accent-preset" title="琥珀色" aria-label="琥珀色" data-accent-choice="#f0a128" style="--swatch:#f0a128"></button>
+              <button type="button" class="accent-preset" title="蓝色" aria-label="蓝色" data-accent-choice="#4687f0" style="--swatch:#4687f0"></button>
+              <button type="button" class="accent-preset" title="紫色" aria-label="紫色" data-accent-choice="#8f62e0" style="--swatch:#8f62e0"></button>
+              <input type="color" id="theme-accent" data-preference="accent" aria-label="自定义强调色">
+              <span id="theme-accent-code" class="accent-code" aria-hidden="true"></span>
+            </div>
+          </div>
+        </section>
+        <section class="preferences-card">
+          <h4>显示</h4>
+          <label class="preferences-row"><span>界面缩放</span><select data-preference="zoom" id="theme-zoom"><option value="80">80%</option><option value="90">90%</option><option value="100">100%</option><option value="110">110%</option><option value="125">125%</option></select></label>
+          <label class="preferences-row"><span>任务列表位置</span><select data-preference="taskSide"><option value="left">左侧</option><option value="right">右侧</option></select></label>
+        </section>
+      </section>
+      {{settingshistory}}
+    </div>
+  </div>
+  <p class="preferences-notice" id="preferences-notice" role="status" hidden></p>
+</dialog>
+<dialog id="provider-credentials" class="preferences-modal" aria-labelledby="credentials-title">
+  <form id="credentials-form">
+    <header class="preferences-modal-header"><h3 id="credentials-title"></h3><button id="credentials-close" type="button" aria-label="关闭密钥编辑">×</button></header>
+    <div id="credentials-fields"></div>
+    <p id="credentials-message" class="help" role="status"></p>
+    <footer><button class="btn btn--secondary" id="credentials-cancel" type="button">取消</button><button class="btn btn--primary" id="credentials-save" type="submit">加密保存</button></footer>
+  </form>
+</dialog>
+<dialog id="service-model-picker" class="preferences-modal" aria-labelledby="service-model-title">
+  <form id="service-model-form">
+    <header class="preferences-modal-header"><h3 id="service-model-title"></h3><button id="service-model-close" type="button" aria-label="关闭模型选择">×</button></header>
+    <label class="visually-hidden" for="service-model-search">搜索兼容模型</label>
+    <input type="search" id="service-model-search" placeholder="搜索兼容模型">
+    <div id="service-model-choices"></div>
+    <p class="help" id="service-model-message" role="status"></p>
+    <footer><button id="service-model-cancel" type="button" class="btn btn--secondary">取消</button><button id="service-model-save" type="submit" class="btn btn--primary" disabled>设为 API 默认模型</button></footer>
+  </form>
+</dialog>

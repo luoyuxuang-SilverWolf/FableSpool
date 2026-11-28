@@ -1,0 +1,271 @@
+"""Local engine protocol for the Windows desktop asset pilot."""
+
+import argparse
+import json
+import re
+import shutil
+import sqlite3
+import sys
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
+from time import monotonic
+from contextlib import ExitStack, closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from .api_errors import ApiError
+from .artifacts import (EXPORT_ROLES, FINAL_STATES, GLB_NAME, MANIFEST, available_artifacts, complete_glb, file_digest,
+                        required_outputs)
+from .jobs import SUPPORTED_JOB, SUPPORTED_MODES, JobStore, register_job_filter
+from .exports import save_files
+from .recipes import INCOMPATIBLE, compatible
+
+
+PROTOCOL_VERSION = 1
+PILOT_RECORD = 'desktop-job.json'
+ARTIFACT_NAMES = {'task.json', 'plan.json', GLB_NAME, MANIFEST, *EXPORT_ROLES}
+
+
+def job_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r'[a-f0-9]{32}', value):
+        raise ValueError('任务编号无效。')
+    return value
+
+
+def within(root, path):
+    resolved = path.resolve()
+    if resolved != root and root not in resolved.parents:
+        raise ValueError('文件路径超出选定的工作区。')
+    return resolved
+
+
+def describe(job):
+    task = job['request']
+    return {'id': job['id'], 'title': task['title'], 'mode': task['mode'], 'created_at': job['created_at'],
+            'geometry': job['models'].get('geometry'), 'height_mm': task.get('height_mm') or
+            task.get('height_mm_including_base'), 'workflow_version': task.get('workflow_version'),
+            **({} if compatible(task) else {'compatibility_error': INCOMPATIBLE})}
+
+
+class DesktopWorkspace:
+    def __init__(self, root):
+        root.mkdir(parents=True, exist_ok=True)
+        self.root = root.resolve()
+        self.source = None
+
+    def status(self):
+        imports = []
+        for path in self.root.iterdir():
+            if not re.fullmatch(r'[a-f0-9]{32}', path.name):
+                continue
+            try:
+                imports.append(self.imported(path.name))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+        imports.sort(key=lambda job: job['created_at'], reverse=True)
+        return {'protocol': PROTOCOL_VERSION, 'imports': imports}
+
+    def select_source(self, directory):
+        root = Path(directory).resolve()
+        with self.connect(root) as db:
+            records = db.execute('SELECT * FROM jobs WHERE status IN (?, ?, ?, ?) AND ' + SUPPORTED_JOB + ' '
+                                 'ORDER BY created_at DESC, rowid DESC LIMIT 100', FINAL_STATES).fetchall()
+        jobs = []
+        for row in records:
+            job = JobStore.record(row)
+            try:
+                source, files = self.artifacts(root, job)
+            except (ValueError, OSError):
+                continue
+            if any(name in files and complete_glb(source / name) for name in ('asset.glb', GLB_NAME)):
+                jobs.append(describe(job))
+        self.source = root
+        return {'jobs': jobs}
+
+    @staticmethod
+    def connect(root):
+        database = within(root, root / 'jobs.sqlite3')
+        if not database.is_file():
+            raise ValueError('请选择包含 jobs.sqlite3 的旧 data 目录。')
+        db = sqlite3.connect(database.as_uri() + '?mode=ro', uri=True, timeout=5)
+        db.row_factory = sqlite3.Row
+        register_job_filter(db)
+        return closing(db)
+
+    @staticmethod
+    def artifacts(root, job):
+        source = within(root, root / 'runs' / job_id(job['id']))
+        for name in ARTIFACT_NAMES:
+            within(source, source / name)
+        files = available_artifacts(source, job)
+        if job['status'] not in FINAL_STATES or not set(required_outputs(job['request'])).issubset(files):
+            raise ValueError('此任务的发布资产不完整。')
+        return source, files
+
+    def import_job(self, identifier):
+        identifier = job_id(identifier)
+        if self.source is None:
+            raise ValueError('请先选择旧工作台的数据目录。')
+        destination = within(self.root, self.root / identifier)
+        if destination.exists():
+            return self.imported(identifier)
+        with self.connect(self.source) as db:
+            job = JobStore.record(db.execute('SELECT * FROM jobs WHERE id=? AND ' + SUPPORTED_JOB, (identifier,)).fetchone())
+        if not compatible(job['request']):
+            raise ValueError(INCOMPATIBLE)
+        source, names = self.artifacts(self.source, job)
+        if shutil.disk_usage(self.root).free < sum((source / name).stat().st_size for name in names):
+            raise ValueError('工作区剩余空间不足，无法复制此任务。')
+        with TemporaryDirectory(prefix='.import-', dir=str(self.root)) as scratch:
+            staged = Path(scratch)
+            for name in names:
+                shutil.copyfile(source / name, staged / name)
+            staged_names = available_artifacts(staged, job)
+            if set(staged_names) != set(names):
+                raise ValueError('复制期间资产发生变化，请稍后重试。')
+            if MANIFEST in names:
+                manifest = json.loads((staged / MANIFEST).read_text(encoding='utf-8'))
+                for entry in manifest['outputs']:
+                    name = entry['name']
+                    if name in staged_names and file_digest(staged / name) != entry['sha256']:
+                        raise ValueError('发布资产校验失败：{}。'.format(name))
+            model = next((name for name in ('asset.glb', GLB_NAME) if name in names and complete_glb(staged / name)), None)
+            if model is None:
+                raise ValueError('此任务没有完整的 GLB 模型。')
+            record = {**describe(job), 'files': names, 'model': model}
+            (staged / PILOT_RECORD).write_text(json.dumps(record, ensure_ascii=False), encoding='utf-8')
+            staged.rename(destination)
+        return self.imported(identifier)
+
+    def imported(self, identifier):
+        folder = within(self.root, self.root / job_id(identifier))
+        record = json.loads(within(folder, folder / PILOT_RECORD).read_text(encoding='utf-8'))
+        if record.get('mode') not in SUPPORTED_MODES:
+            raise KeyError('任务不存在。')
+        if not compatible(record):
+            return {**record, 'compatibility_error': INCOMPATIBLE}
+        names = record['files']
+        if record['id'] != identifier or any(name not in ARTIFACT_NAMES for name in names):
+            raise ValueError('工作区中的导入记录无效。')
+        if record['model'] not in ('asset.glb', GLB_NAME) or record['model'] not in names:
+            raise ValueError('工作区中的模型引用无效。')
+        preview = within(folder, folder / record['model'])
+        if not complete_glb(preview):
+            raise ValueError('工作区中的预览模型不完整。')
+        poster = within(folder, folder / 'front.png') if 'front.png' in names else None
+        return {**record, 'model_path': str(preview), 'poster_path': str(poster) if poster else None}
+
+    def save_bundle(self, identifier, destination):
+        record = self.imported(identifier)
+        if record.get('compatibility_error'):
+            raise ValueError(INCOMPATIBLE)
+        folder = within(self.root, self.root / identifier)
+        files = [(name, within(folder, folder / name)) for name in record['files']]
+        return save_files(destination, files, bundle=True, protected=(self.root, self.root.parent / 'production'))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--workspace', required=True, type=Path)
+    parser.add_argument('--production-workspace', type=Path)
+    args = parser.parse_args()
+    sys.stdin.reconfigure(encoding='utf-8')
+    sys.stdout.reconfigure(encoding='utf-8', newline='\n')
+    workspace = DesktopWorkspace(args.workspace)
+    handlers = {'status': workspace.status, 'select_source': workspace.select_source,
+                'import_job': workspace.import_job, 'save_bundle': workspace.save_bundle}
+    with ExitStack() as session:
+        if args.production_workspace:
+            from .desktop_production import DesktopProduction, open_provider, worker_lock
+            production = DesktopProduction(args.production_workspace)
+            try:
+                session.enter_context(worker_lock(production.store.root))
+            except SystemExit as error:
+                def unavailable(message=str(error), **_):
+                    raise ValueError(message)
+
+                handlers.update(dict.fromkeys(
+                    ('workbench', 'select_tools', 'save_asset', 'export_location', 'configure_export_location'), unavailable))
+            else:
+                session.enter_context(production)
+                handlers.update(workbench=production.request, select_tools=production.select_tools,
+                                save_asset=production.save_asset, open_provider=open_provider,
+                                export_location=production.exports.current,
+                                configure_export_location=production.exports.configure)
+                migration = production.migration
+                handlers.update(migration_status=migration.status, migration_scan=migration.inspect,
+                                migration_start=migration.begin, migration_resume=migration.resume,
+                                migration_rollback=migration.rollback, migration_discard=migration.discard)
+        serve(handlers)
+
+
+class BackgroundOperations:
+    def __init__(self, handlers, executor):
+        self.handlers = handlers
+        self.executor = executor
+        self.lock = Lock()
+        self.pending = {}
+
+    def start(self, operation, arguments):
+        path = arguments.get('path', '')
+        route = path.partition('?')[0]
+        if operation not in ('save_asset', 'save_bundle') and not (
+                operation == 'workbench' and (route in ('/api/diagnostics', '/api/cloud-settings/test')
+                    or route.startswith('/api/local-models/') and route.endswith(('/probe', '/smoke')))):
+            raise ValueError('此指令不支持后台执行。')
+        with self.lock:
+            if sum(not future.done() for future in self.pending.values()) >= 6:
+                raise ApiError('后台操作繁忙，请稍后重试。', 'operations_busy', 503, retriable=True)
+            if len(self.pending) >= 64:
+                oldest = next(key for key, future in self.pending.items() if future.done())
+                del self.pending[oldest]
+            identifier = uuid.uuid4().hex
+            self.pending[identifier] = self.executor.submit(self.handlers[operation], **arguments)
+        return {'operation_id': identifier}
+
+    def status(self, identifier):
+        with self.lock:
+            future = self.pending.get(identifier)
+        if future is None:
+            raise ApiError('无法确认后台操作的结果。请检查任务记录或目标文件。', 'operation_unknown', 404)
+        return {'state': 'completed', 'value': future.result()} if future.done() else {'state': 'running'}
+
+
+def serve(handlers):
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix='desktop-operation') as executor:
+        operations = BackgroundOperations(handlers, executor)
+        handlers.update(operation_start=operations.start, operation_status=operations.status)
+        for line in sys.stdin:
+            started = monotonic()
+            request_id = None
+            operation = ''
+            try:
+                message = json.loads(line)
+                operation = message['op']
+                request_id = message.get('request_id')
+                result = handlers[operation](**message.get('args', {}))
+                reply = {'result': result}
+            except ApiError as error:
+                reply = {'error': str(error), 'error_info': error.public()}
+            except KeyError:
+                error = ApiError('任务或请求不存在。', 'not_found', 404)
+                reply = {'error': str(error), 'error_info': error.public()}
+            except (TypeError, AttributeError, ValueError) as error:
+                reply = {'error': str(error) if isinstance(error, ValueError) else '读取任务或处理指令失败。'}
+            except (OSError, sqlite3.Error):
+                error = ApiError('无法读取或保存文件。请检查数据目录、输出路径和可用空间。', 'engine_io')
+                reply = {'error': str(error), 'error_info': error.public()}
+            if request_id is not None:
+                reply['request_id'] = request_id
+            payload = json.dumps(reply, ensure_ascii=False)
+            print(payload, flush=True)
+            elapsed = monotonic() - started
+            if elapsed >= .25:
+                name = operation if isinstance(operation, str) and operation in handlers else 'unknown'
+                print('ipc {} {} {:.0f}ms {} bytes {}'.format(request_id, name, elapsed * 1000,
+                      len(payload.encode('utf-8')), 'error' if 'error' in reply else 'ok'), file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main()

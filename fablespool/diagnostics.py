@@ -1,0 +1,143 @@
+import importlib.util
+import shutil
+import subprocess
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .jobs import CLOUD_MODELS, FILE_CLOUD_MODELS, LOCAL_CUSTOM, LOCAL_TRIPOSR
+from .model_catalog import LOCAL_TRIPOSG
+from .workflow import HUNYUAN_MODELS, WorkflowError, json_api, tool_environment
+
+
+def check(identifier, label, status, message):
+    return {'id': identifier, 'label': label, 'status': status, 'message': message}
+
+
+def service_check(identifier, label, endpoint, expected_field, expected_type):
+    try:
+        payload = json_api(endpoint, local=True, timeout=2)
+    except WorkflowError as error:
+        if error.code == 'endpoint_unreachable':
+            return check(identifier, label, 'unreachable', '启动本机服务并核对端口后重试。'), None
+        return check(identifier, label, 'invalid_response', str(error)), None
+    if not isinstance(payload.get(expected_field), expected_type):
+        return check(identifier, label, 'invalid_response', '请确认该端口由预期的模型服务提供。'), None
+    return check(identifier, label, 'ready', '本机服务已响应。'), payload[expected_field]
+
+
+def ollama_checks(settings):
+    service, models = service_check('ollama', 'Ollama', settings.ollama + '/api/tags', 'models', list)
+    if models is None:
+        return [service]
+    tag = settings.ollama_model if ':' in settings.ollama_model else settings.ollama_model + ':latest'
+    installed = any(isinstance(item, dict) and tag in (item.get('name'), item.get('model')) for item in models)
+    message = '{} 已就绪。'.format(tag) if installed else '请下载 {} 后重新检查。'.format(tag)
+    return [service, check('ollama_model', '本地规划模型', 'ready' if installed else 'missing_dependency', message)]
+
+
+def comfy_checks(settings, model):
+    service, _ = service_check('comfy', 'ComfyUI', settings.comfy + '/system_stats', 'system', dict)
+    try:
+        graph = settings.workflow(local_model=model)
+        if not any(node['inputs'].get('image') == 'FABLE_FRONT' for node in graph.values()):
+            raise ValueError
+        message = ('自定义 API 文件和正面参考图入口有效。' if model == LOCAL_CUSTOM
+                   else '{} 工作流将使用选中的参考图。'.format(HUNYUAN_MODELS[model][0]))
+        workflow = check('workflow', 'ComfyUI 工作流', 'ready', message)
+    except OSError:
+        workflow = check('workflow', 'ComfyUI 工作流', 'invalid_config', '无法读取已配置的工作流文件。')
+    except ValueError:
+        workflow = check('workflow', 'ComfyUI 工作流', 'invalid_config', '检查 API 格式和 FABLE_FRONT 正面参考图入口。')
+    checks = [service, workflow]
+    if model in HUNYUAN_MODELS and service['status'] == 'ready':
+        label, checkpoint, _ = HUNYUAN_MODELS[model]
+        try:
+            endpoint = settings.comfy + '/object_info/ImageOnlyCheckpointLoader'
+            node = json_api(endpoint, local=True, timeout=3)['ImageOnlyCheckpointLoader']
+            choices = node['input']['required']['ckpt_name'][0]
+            known = checkpoint in choices
+        except (KeyError, TypeError, IndexError, WorkflowError):
+            checks.append(check('comfy_model', '本地几何模型', 'invalid_response', '无法读取 ComfyUI 检查点清单。'))
+        else:
+            message = ('{} 已出现在 ComfyUI 模型列表。'.format(label) if known else
+                       '在 ComfyUI 的 models/checkpoints 中安装 {}。'.format(checkpoint))
+            checks.append(check('comfy_model', '本地几何模型', 'ready' if known else 'missing_dependency', message))
+    return checks
+
+
+def tool_check(name, configured, variable):
+    identifier = name.lower()
+    if not configured:
+        return check(identifier, name, 'missing_config', '请设置 {} 或将程序加入 PATH。'.format(variable))
+    path = shutil.which(configured)
+    if not path and Path(configured).is_file():
+        path = str(Path(configured).absolute())
+    if not path:
+        return check(identifier, name, 'not_executable', '可执行文件不存在，请检查 {}。'.format(variable))
+    try:
+        subprocess.run([path, '--version'], check=True, timeout=4, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=tool_environment(),
+                       creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    except (OSError, subprocess.SubprocessError):
+        return check(identifier, name, 'not_executable', '程序无法启动或版本命令未正常退出。')
+    return check(identifier, name, 'ready', '可执行文件能正常启动。')
+
+
+def cloud_checks(settings, kind, cloud_model=None):
+    if cloud_model in FILE_CLOUD_MODELS:
+        provider = FILE_CLOUD_MODELS[cloud_model]
+        name = provider.title()
+        if getattr(settings, provider + '_key'):
+            return [check(provider, name, 'configured', '凭据已配置，可在设置中查询余额。')]
+        return [check(provider, name, 'missing_config', '请在设置中填写 {} API Key。'.format(name))]
+    if not settings.ali_key:
+        ali = check('dashscope', '百炼', 'missing_config', '请在右上角设置中填写百炼 API Key。')
+    elif urlsplit(settings.ali_url).scheme != 'https' or not urlsplit(settings.ali_url).hostname:
+        ali = check('dashscope', '百炼', 'invalid_config', '请设置有效的 HTTPS 接口地址。')
+    else:
+        ali = check('dashscope', '百炼', 'configured', '凭据已配置，可在设置中测试连接。')
+    if kind == 'dimension':
+        return [ali]
+    if settings.tokenhub_key:
+        return [ali, check('tokenhub', '腾讯 TokenHub', 'configured', '凭据已配置，可在设置中测试连接。')]
+    if cloud_model:
+        return [ali, check('tokenhub', '腾讯 TokenHub', 'missing_config', '所选模型需要 TokenHub API Key。')]
+    if not (settings.tencent_id and settings.tencent_key and settings.tencent_region):
+        tencent = check('tokenhub', '腾讯 TokenHub', 'missing_config', '请在设置中填写 TokenHub API Key。')
+    else:
+        try:
+            sdk = importlib.util.find_spec('tencentcloud.ai3d.v20250513.ai3d_client')
+        except (ImportError, ValueError):
+            sdk = None
+        tencent = (check('tencent', '腾讯混元', 'configured', '凭据和 SDK 已配置，可在设置中测试连接。') if sdk else
+                   check('tencent', '腾讯混元', 'missing_dependency', '请在工作台使用的 Python 环境安装腾讯 ai3d SDK。'))
+    return [ali, tencent]
+
+
+def diagnose(settings, mode, kind, cloud_model=None, local_model=None):
+    if mode not in ('local', 'cloud_api') or kind not in ('figurine', 'dimension'):
+        raise ValueError('请选择有效的模式和任务类型。')
+    if cloud_model and (mode != 'cloud_api' or kind != 'figurine' or cloud_model not in CLOUD_MODELS):
+        raise ValueError('请选择有效的云端手办模型。')
+    if mode == 'local' or local_model is not None:
+        selected = (LOCAL_TRIPOSG if mode == 'local' and kind == 'figurine' and local_model == LOCAL_TRIPOSG else
+                    settings.models(mode, kind, cloud_model, local_model=local_model).get('local_model'))
+    if mode == 'local':
+        checks = ollama_checks(settings)
+        if selected == LOCAL_TRIPOSR:
+            missing = settings.triposr_missing()
+            checks.append(check('triposr', 'TripoSR', 'missing_dependency' if missing else 'configured',
+                                '缺少 {}。'.format('、'.join(missing)) if missing
+                                else '已找到本地运行环境与权重，生成时检查 CUDA 和推理依赖。'))
+        elif selected == LOCAL_TRIPOSG:
+            missing = settings.triposg_missing()
+            checks.append(check('triposg', 'TripoSG', 'missing_dependency' if missing else 'configured',
+                                '实验配方或权重尚未准备。' if missing else '实验配方已找到，可在本地模型中试跑。'))
+        elif selected:
+            checks.extend(comfy_checks(settings, selected))
+    else:
+        checks = cloud_checks(settings, kind, cloud_model)
+    if kind == 'dimension':
+        checks.append(tool_check('FreeCAD', settings.freecad, 'FABLE_FREECAD'))
+    checks.append(tool_check('Blender', settings.blender, 'FABLE_BLENDER'))
+    return {'mode': mode, 'kind': kind, 'checks': checks}

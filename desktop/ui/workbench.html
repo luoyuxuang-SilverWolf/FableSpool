@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>FableSpool · 3D 模型生产</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/window-chrome.css">
+  <link rel="stylesheet" href="/workbench-desktop.css">
+  <link rel="stylesheet" href="/desktop-settings.css">
+  <script src="/desktop-preferences.js"></script>
+  <script src="/window-chrome.js" defer></script>
+  <script src="/client.js" defer></script>
+  <script src="/workbench-desktop.js" defer></script>
+  <script src="/workbench-bridge.js" defer></script>
+  <script src="/migration.js" defer></script>
+  <script src="/desktop-settings.js" defer></script>
+  <script src="/app.js" defer></script>
+  <script src="/settings.js" defer></script>
+  <script src="/local-models.js" defer></script>
+  <script src="/extensions.js" defer></script>
+</head>
+<body class="desktop-shell" data-area="workspace" data-draft="true">
+  <a class="skip-link" href="#main">跳到工作台</a>
+  <header class="window-chrome desktop-titlebar">
+    <button type="button" id="desktop-settings-back" class="btn" aria-label="返回工作台"><span aria-hidden="true">←</span> 工作台</button>
+    <button type="button" id="desktop-toggle-left" class="btn desktop-icon-button" aria-controls="desktop-sidebar" aria-expanded="true" aria-label="折叠任务栏" title="任务栏"><span class="pane-icon pane-left" aria-hidden="true"></span></button>
+    <div class="desktop-brand" data-tauri-drag-region="deep"><img class="app-mark" src="/app-mark.png" alt=""><strong>FableSpool</strong></div>
+    <nav class="desktop-app-menu" aria-label="应用菜单">
+      <details class="desktop-menu">
+        <summary>任务</summary>
+        <div class="desktop-menu-items">
+          <button type="button" data-command="new">新建任务 <kbd>Ctrl+N</kbd></button>
+          <button type="button" data-command="search">搜索任务 <kbd>Ctrl+F</kbd></button>
+          <button type="button" data-command="save" disabled>保存模型 <kbd>Ctrl+Shift+S</kbd></button>
+        </div>
+      </details>
+      <details class="desktop-menu">
+        <summary>视图</summary>
+        <div class="desktop-menu-items">
+          <button type="button" data-command="left" aria-controls="desktop-sidebar">折叠任务栏</button>
+          <button type="button" data-command="right" aria-controls="desktop-inspector">折叠详情栏</button>
+        </div>
+      </details>
+      <button type="button" class="desktop-menu-action" id="desktop-open-export" title="在资源管理器中打开模型导出文件夹">模型保存位置</button>
+    </nav>
+    <div class="window-drag-space" data-tauri-drag-region aria-hidden="true"></div>
+    <!-- shared:window -->
+    <div class="window-controls" role="group" aria-label="窗口控制">
+      <button type="button" data-window-action="minimize" aria-label="最小化" title="最小化"><span aria-hidden="true"></span></button>
+      <button type="button" data-window-action="toggleMaximize" aria-label="最大化" title="最大化"><span aria-hidden="true"></span></button>
+      <button type="button" data-window-action="close" aria-label="关闭窗口" title="关闭窗口"><span aria-hidden="true"></span></button>
+    </div>
+    <p class="window-error" role="status" hidden></p>
+    <!-- /shared:window -->
+  </header>
+  <nav class="desktop-rail" aria-label="工作区">
+    <button type="button" id="desktop-home" class="btn desktop-rail-button" aria-controls="desktop-workspace" aria-label="工作台" aria-current="page" title="工作台"><span class="rail-symbol rail-workbench" aria-hidden="true"></span></button>
+    <div class="desktop-rail-tools">
+      <button type="button" id="extensions-link" class="btn desktop-rail-button" aria-controls="desktop-printing" aria-label="拓展功能" title="拓展功能"><span class="rail-symbol rail-extensions" aria-hidden="true"></span></button>
+      <button type="button" id="open-settings" class="btn desktop-rail-button" aria-controls="cloud-settings" aria-label="设置" title="设置" disabled><span class="rail-symbol rail-settings" aria-hidden="true">⚙</span></button>
+    </div>
+  </nav>
+  <aside class="desktop-sidebar" id="desktop-sidebar" aria-label="任务导航">
+    <div class="desktop-task-list-heading">
+      <h2>任务</h2>
+      <div class="desktop-task-list-actions">
+        <button type="button" id="refresh" class="btn desktop-new" title="刷新任务" aria-label="刷新任务"><span aria-hidden="true">↻</span></button>
+        <button type="button" id="desktop-new" class="btn desktop-new" title="新建任务 (Ctrl+N)"><span aria-hidden="true">＋</span>新建任务</button>
+      </div>
+    </div>
+    <label class="desktop-search"><span class="desktop-search-mark" aria-hidden="true"></span><input type="search" id="desktop-search" placeholder="搜索任务" aria-label="搜索任务"></label>
+    <div class="queue-filters"><select id="queue-filter" aria-label="任务状态"><option value="all">全部状态</option><option value="active">进行中</option><option value="attention">需处理</option><option value="done">已完成</option></select></div>
+    <div id="queue-body" class="desktop-queue" aria-busy="true"><p class="empty">正在读取运行记录。</p></div>
+    <nav class="queue-pages" aria-label="任务列表分页"><button id="queue-prev" type="button" class="btn btn--secondary" disabled>上一页</button><button id="queue-next" type="button" class="btn btn--secondary" disabled>下一页</button></nav>
+  </aside>
+  <div class="desktop-engine"><span class="mast-note" id="connection" role="status" data-state="loading" title="正在连接本机">正在连接本机</span></div>
+  <div id="desktop-left-split" class="desktop-split" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="desktop-sidebar" aria-label="调整任务栏宽度"></div>
+  <div class="desktop-content" id="main" tabindex="-1">
+    <header class="desktop-toolbar">
+      <div class="desktop-caption"><h1 id="desktop-title">新建任务</h1><span id="desktop-mode" class="desktop-mode">本地模式</span></div>
+      <div id="desktop-commands" class="desktop-commands">
+        <button type="button" id="restart-queue" class="btn btn--secondary" hidden>恢复生产队列</button>
+        <button type="button" id="clear-case" class="btn btn--secondary desktop-clear">清空案例</button>
+        <button type="button" id="desktop-toggle-right" class="btn desktop-icon-button" aria-controls="desktop-inspector" aria-expanded="true" aria-label="折叠详情栏" title="详情栏"><span class="pane-icon pane-right" aria-hidden="true"></span></button>
+      </div>
+    </header>
+    <main id="desktop-workspace" class="desktop-workspace" aria-labelledby="desktop-title">
+      <div class="desktop-stage">
+        <section id="desktop-references" class="desktop-references" aria-labelledby="desktop-reference-title">
+          <div class="desktop-reference-content">
+            <header><h2 id="desktop-reference-title">添加参考图</h2><p class="help">将图片拖到对应视角，或点击选择。PNG 或 JPEG，每张最大 5 MiB。</p></header>
+            <fieldset id="reference-fields" aria-label="参考图">
+              <div class="desktop-reference-grid">
+                <div class="desktop-reference-slot" data-view="front">
+                  <label><input form="create" type="file" name="front" accept="image/png,image/jpeg" aria-label="选择正面参考图" required><span class="reference-preview" aria-hidden="true">＋</span><span class="reference-label"><strong>正面</strong><small id="front-name">选择正面参考图</small></span></label>
+                  <button type="button" class="reference-remove" aria-label="移除正面参考图" hidden>×</button>
+                </div>
+                <div id="extra-views">
+                  <div class="desktop-reference-slot" data-view="left">
+                    <label><input form="create" type="file" name="left" accept="image/png,image/jpeg" aria-label="选择左侧参考图"><span class="reference-preview" aria-hidden="true">＋</span><span class="reference-label"><strong>左侧</strong><small>可选</small></span></label>
+                    <button type="button" class="reference-remove" aria-label="移除左侧参考图" hidden>×</button>
+                  </div>
+                  <div class="desktop-reference-slot" data-view="back">
+                    <label><input form="create" type="file" name="back" accept="image/png,image/jpeg" aria-label="选择背面参考图"><span class="reference-preview" aria-hidden="true">＋</span><span class="reference-label"><strong>背面</strong><small>可选</small></span></label>
+                    <button type="button" class="reference-remove" aria-label="移除背面参考图" hidden>×</button>
+                  </div>
+                  <div class="desktop-reference-slot" data-view="right">
+                    <label><input form="create" type="file" name="right" accept="image/png,image/jpeg" aria-label="选择右侧参考图"><span class="reference-preview" aria-hidden="true">＋</span><span class="reference-label"><strong>右侧</strong><small>可选</small></span></label>
+                    <button type="button" class="reference-remove" aria-label="移除右侧参考图" hidden>×</button>
+                  </div>
+                </div>
+              </div>
+              <p id="reference-error" class="detail-error" role="status"></p>
+            </fieldset>
+            <button type="button" class="btn btn--secondary desktop-draft-options" id="desktop-draft-options">编辑任务参数</button>
+          </div>
+        </section>
+        <div class="desktop-production" id="desktop-production" hidden>
+          <section class="desktop-viewer" aria-labelledby="preview-heading">
+            <header class="desktop-viewer-header">
+              <h2 id="preview-heading" tabindex="-1">模型视窗</h2>
+              <div id="view-select" class="view-select" aria-label="模型视图" role="group" hidden></div>
+              <button id="material-toggle" type="button" class="btn btn--secondary" aria-pressed="false" hidden>查看原材质</button>
+            </header>
+            <section id="task-feedback" class="panel task-feedback" aria-label="任务状态" hidden></section>
+            <div class="viewport desktop-viewport">
+              <div class="model-media" id="model-media"></div>
+              <template id="sample-view"><div class="empty-model"><span class="empty-model-mark" aria-hidden="true"></span><p>等待模型</p></div></template>
+              <div class="desktop-viewer-note"><span id="view-label">等待资产</span><p id="view-context"></p></div>
+            </div>
+          </section>
+          {{workflow}}
+        </div>
+      </div>
+      <div id="desktop-right-split" class="desktop-split" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="desktop-inspector" aria-label="调整详情栏宽度"></div>
+      <aside id="desktop-inspector" class="desktop-inspector" aria-label="任务详情">
+        <div class="desktop-inspector-tabs" role="tablist" aria-label="任务详情分类">
+          <button type="button" role="tab" id="desktop-tab-params" aria-controls="desktop-params" aria-selected="true">参数</button>
+          <button type="button" role="tab" id="desktop-tab-log" aria-controls="desktop-log" aria-selected="false" tabindex="-1" disabled>实时日志</button>
+          <button type="button" role="tab" id="desktop-tab-assets" aria-controls="desktop-assets" aria-selected="false" tabindex="-1" disabled>资产</button>
+        </div>
+        <section id="desktop-params" role="tabpanel" aria-labelledby="desktop-tab-params" class="desktop-inspector-body">
+          <div id="desktop-draft-form">{{create}}</div>
+          <dl id="desktop-task-params" class="desktop-task-params" hidden></dl>
+        </section>
+        <section id="desktop-log" role="tabpanel" aria-labelledby="desktop-tab-log" class="desktop-log" hidden>
+          <ol id="run-log" class="run-log" aria-label="实时日志" role="log" aria-relevant="additions" tabindex="0"></ol>
+          <p id="run-log-empty" class="muted">选择任务查看实时日志。</p>
+          <label class="check desktop-log-follow"><input type="checkbox" id="desktop-follow-log" checked> 跟随最新日志</label>
+        </section>
+        <section id="desktop-assets" role="tabpanel" aria-labelledby="desktop-tab-assets" class="desktop-inspector-body" hidden>
+          <div id="details" aria-label="任务资产" hidden></div>
+        </section>
+      </aside>
+      <footer class="desktop-dock" aria-label="任务操作">
+        <div class="desktop-dock-copy">
+          <p id="desktop-dock-context">正面参考图未添加</p>
+          <p id="desktop-notice" role="status"></p>
+        </div>
+        <div id="desktop-draft-action"></div>
+        <div id="desktop-run-actions" hidden>
+          <button type="button" id="desktop-show-log" class="btn btn--secondary">查看日志</button>
+          <div id="desktop-save" hidden></div>
+        </div>
+      </footer>
+    </main>
+    <div id="desktop-settings" class="desktop-secondary" hidden>{{settings}}</div>
+    <section id="desktop-printing" class="desktop-secondary desktop-printing" aria-labelledby="desktop-print-heading" hidden>
+      <header class="desktop-page-heading"><h2 id="desktop-print-heading">3D 打印拓展</h2><span class="printer-tag">Bambu Lab P2S</span><button type="button" id="back-to-workbench" class="btn btn--secondary">返回工作台</button></header>
+      {{printing}}
+    </section>
+  </div>
+  <template id="desktop-environment">
+    {{environment}}
+    <p id="desktop-import-tools"></p>
+  </template>
+</body>
+</html>

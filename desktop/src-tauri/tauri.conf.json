@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FableSpool",
+  "version": "0.2.5",
+  "identifier": "app.fablespool.desktop",
+  "build": {
+    "beforeDevCommand": "npm run prepare:desktop",
+    "beforeBuildCommand": "npm run prepare:desktop",
+    "frontendDist": "../.build/ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "FableSpool · 3D 模型生产",
+        "create": false,
+        "decorations": false,
+        "backgroundColor": "#202020",
+        "zoomHotkeysEnabled": false,
+        "dragDropEnabled": false,
+        "width": 1240,
+        "height": 800,
+        "minWidth": 620,
+        "minHeight": 520
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost blob:; img-src 'self' asset: http://asset.localhost data: blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'",
+      "assetProtocol": { "enable": true, "scope": [] }
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.ico"],
+    "resources": { "engine-payload/fablespool-engine/": "engine/" }
+  }
+}

@@ -1,0 +1,37 @@
+import json
+import os
+from pathlib import Path
+
+import FreeCAD as App
+import Import
+import Mesh
+
+
+directory = Path(os.environ['FABLE_RUN_DIR'])
+output = Path(os.environ.get('FABLE_OUTPUT_DIR', str(directory)))
+task = json.loads((directory / 'task.json').read_text(encoding='utf-8'))['request']
+doc = App.newDocument('FableSpoolPart')
+block = doc.addObject('Part::Box', 'Block')
+block.Length = task['length_mm']
+block.Width = task['width_mm']
+block.Height = task['height_mm']
+part = block
+if task['hole_mm']:
+    bore = doc.addObject('Part::Cylinder', 'Bore')
+    bore.Radius = task['hole_mm'] / 2
+    bore.setExpression('Height', 'Block.Height')
+    bore.setExpression('Placement.Base.x', 'Block.Length / 2')
+    bore.setExpression('Placement.Base.y', 'Block.Width / 2')
+    part = doc.addObject('Part::Cut', 'Part')
+    part.Base = block
+    part.Tool = bore
+    block.Visibility = False
+    bore.Visibility = False
+doc.recompute()
+doc.saveAs(str(output / 'part.FCStd'))
+Import.export([part], str(output / 'part.step'))
+Mesh.export([part], str(output / 'part.stl'))
+App.closeDocument(doc.Name)
+if App.GuiUp:
+    import FreeCADGui
+    FreeCADGui.getMainWindow().close()
