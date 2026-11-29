@@ -14,6 +14,15 @@
   }
 
   window.fableDesktop = {
+    async importRepair() {
+      try {
+        const result = await invoke('choose_repair_model');
+        return result ? await waitForOperation(result.operation_id) : null;
+      } catch (error) {
+        throw window.fableClient.requestError(error);
+      }
+    },
+
     async request(path, body, signal) {
       signal?.throwIfAborted();
       try {
@@ -33,6 +42,17 @@
       return file ? convertFileSrc(file) + (revision ? '?' + revision : '') : '';
     },
 
+    async saveAsset(path, filename, onSave) {
+      try {
+        const result = await invoke('save_asset', { path, filename });
+        if (!result?.operation_id) return result;
+        onSave?.();
+        return await waitForOperation(result.operation_id);
+      } catch (error) {
+        throw window.fableClient.requestError(error);
+      }
+    },
+
     saveLink(link, filename, message) {
       const path = link.getAttribute('href');
       link.removeAttribute('download');
@@ -42,11 +62,9 @@
         saving.add(path);
         link.setAttribute('aria-busy', 'true');
         try {
-          let result = await invoke('save_asset', { path, filename });
-          if (result?.operation_id) {
+          const result = await window.fableDesktop.saveAsset(path, filename, () => {
             message.textContent = '正在校验并保存资产…';
-            result = await waitForOperation(result.operation_id);
-          }
+          });
           if (result) message.textContent = `已保存 ${result.name}。`;
         } catch (error) {
           message.textContent = window.fableClient.requestError(error).message;

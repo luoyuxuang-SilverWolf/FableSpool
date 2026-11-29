@@ -17,6 +17,7 @@ from .jobs import FILE_CLOUD_MODELS, FILE_MODEL_FIELDS, JobStore
 from .model_catalog import LOCAL_CAPABILITIES, needs_comfy
 from .local_services import DESKTOP_COMFY_PORT, local_services, managed_service_files
 from .migration import Migration
+from .repair import REPAIR_FILES, REPAIR_PROJECT, RepairWorkspace
 from .server import worker_lock
 from .recipes import INCOMPATIBLE, compatible
 from .workbench import CLOUD_SETTINGS_PATH, JOB_PATH, LOCAL_MODEL_ACTION, Workbench, can_bundle, job_asset
@@ -43,6 +44,7 @@ class DesktopProduction:
         self.workspace = workspace.resolve()
         self.store = JobStore(self.workspace / 'production')
         self.exports = ExportLocation(self.workspace)
+        self.repair = RepairWorkspace(self.workspace, self.store, self.exports)
         self.tools_file = self.store.root / 'local-tools.json'
         self.tools_warning = ''
         self.cloud = CloudSettings(self.store.root, Settings(tools=self.load_tools(), default_comfy_port=DESKTOP_COMFY_PORT))
@@ -191,6 +193,23 @@ class DesktopProduction:
             limit = 8192 if target.path.startswith(CLOUD_SETTINGS_PATH) else 29 * 1024 * 1024
             if len(json.dumps(body, ensure_ascii=False).encode('utf-8')) > limit:
                 raise ValueError('请求数据超过容量上限。')
+        if target.path == '/api/repair' and body is None:
+            return {'value': self.repair.projects(), 'assets': {}}
+        if target.path == '/api/repair/from-job' and body is not None:
+            return {'value': self.repair.from_job(body['id']), 'assets': {}}
+        repair_project = REPAIR_PROJECT.fullmatch(target.path)
+        if repair_project:
+            identifier, action = repair_project.groups()
+            if not action and body is None:
+                return self.repair.view(identifier)
+            if action == 'progress' and body is None:
+                return {'value': self.repair.progress(identifier), 'assets': {}}
+            if action and action != 'progress' and body is not None:
+                if action in ('analyze', 'apply'):
+                    value = self.repair.run(identifier, body, action == 'apply', self.cloud.base.blender)
+                else:
+                    value = self.repair.change(identifier, action, body)
+                return {'value': value, 'assets': {}}
         diagnostics = target.path == '/api/diagnostics' and body is None
         if diagnostics:
             query = parse_qs(target.query, max_num_fields=8)
@@ -246,6 +265,9 @@ class DesktopProduction:
                     assets['/api/jobs/{}/{}'.format(job['id'], action)] = str(resolved)
 
     def save_asset(self, path, destination):
+        repair_file = REPAIR_FILES.fullmatch(path)
+        if repair_file:
+            return self.repair.save(*repair_file.groups(), destination)
         match = JOB_PATH.fullmatch(path)
         if not match or not match[2]:
             raise ValueError('请选择任务中的资产。')

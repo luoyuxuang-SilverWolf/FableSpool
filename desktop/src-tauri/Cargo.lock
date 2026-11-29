@@ -996,7 +996,7 @@ dependencies = [
 
 [[package]]
 name = "fablespool-desktop"
-version = "0.2.5"
+version = "0.2.7"
 dependencies = [
  "serde_json",
  "tauri",

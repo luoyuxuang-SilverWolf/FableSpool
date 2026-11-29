@@ -1,6 +1,6 @@
 {
   "name": "fablespool-desktop",
-  "version": "0.2.5",
+  "version": "0.2.7",
   "private": true,
   "scripts": {
     "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File ./start-dev.ps1",

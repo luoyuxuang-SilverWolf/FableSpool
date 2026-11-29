@@ -10,7 +10,7 @@ FableSpool 的核心目标是由 Agent 自动生产高精度 3D 模型。用户�
 
 ## 打开工作台
 
-Windows 上双击根目录的 `Start FableSpool.cmd` 启动 0.2.5 桌面开发版。修改源码后，先关闭应用，再运行同一脚本并传入 `build` 重建。任务和设置固定在 `data/desktop`，工具与权重位于 `data/tools`。构建说明见 [Windows 客户端](desktop/README.md)，旧版和各次整理资料见 [统一备份](backups/README.md)。
+Windows 上双击根目录的 `Start FableSpool.cmd` 启动 0.2.7 桌面开发版。修改源码后，先关闭应用，再运行同一脚本并传入 `build` 重建。任务和设置固定在 `data/desktop`，工具与权重位于 `data/tools`。构建说明见 [Windows 客户端](desktop/README.md)，旧版和各次整理资料见 [统一备份](backups/README.md)。
 
 ### 浏览器开发入口
 

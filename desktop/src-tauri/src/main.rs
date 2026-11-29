@@ -275,6 +275,9 @@ async fn workbench_request(
     tauri::async_runtime::spawn_blocking(move || {
         let route = path.split('?').next().unwrap_or(&path);
         let background = matches!(route, "/api/diagnostics" | "/api/cloud-settings/test")
+            || route == "/api/repair/from-job"
+            || (route.starts_with("/api/repair/")
+                && ["/analyze", "/apply", "/adopt", "/rollback"].iter().any(|&action| route.ends_with(action)))
             || (route.starts_with("/api/local-models/") && (route.ends_with("/probe") || route.ends_with("/smoke")));
         let arguments = json!({ "path": path, "body": body });
         if background {
@@ -290,6 +293,20 @@ async fn workbench_request(
             }
         }
         Ok(reply)
+    })
+    .await
+    .map_err(|error| ipc_error("engine_unavailable", &error.to_string()))?
+}
+
+#[tauri::command]
+async fn choose_repair_model(app: AppHandle) -> Result<Option<Value>, Value> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(file) = app.dialog().file().set_title("导入打印修复模型")
+            .add_filter("3D 模型", &["stl", "obj", "glb", "3mf"]).blocking_pick_file() else {
+            return Ok(None);
+        };
+        let source = file.into_path().map_err(|error| ipc_error("repair_import_failed", &error.to_string()))?;
+        start_operation(&app, "repair_import", json!({ "source": source })).map(Some)
     })
     .await
     .map_err(|error| ipc_error("engine_unavailable", &error.to_string()))?
@@ -388,25 +405,33 @@ fn pick_export_destination(
 ) -> Result<Option<PathBuf>, String> {
     let location = call(app, "export_location", json!({}))?;
     let directory = location["path"].as_str().ok_or("无法读取模型保存目录。")?;
-    let suggested = suggested_filename(filename);
+    let suffix = filename.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
+    let format = match (bundle, suffix.as_deref()) {
+        (true, _) => Some(("ZIP 压缩包", "zip")),
+        (_, Some("stl")) => Some(("STL 模型", "stl")),
+        (_, Some("3mf")) => Some(("3MF 模型", "3mf")),
+        _ => None,
+    };
+    let basename = if let (Some(suffix), Some((_, extension))) = (suffix.as_deref(), format) {
+        if suffix == extension { &filename[..filename.len() - suffix.len() - 1] } else { filename }
+    } else { filename };
+    let suggested = suggested_filename(basename);
     let picker = app
         .dialog()
         .file()
         .set_title("另存模型资产")
         .set_directory(directory);
-    let picker = if bundle {
-        picker
-            .add_filter("ZIP 压缩包", &["zip"])
-            .set_file_name(format!("{suggested}.zip"))
-    } else {
-        picker.set_file_name(suggested)
+    let picker = match format {
+        Some((label, extension)) => picker.add_filter(label, &[extension])
+            .set_file_name(format!("{suggested}.{extension}")),
+        None => picker.set_file_name(suggested),
     };
     let Some(file) = picker.blocking_save_file() else {
         return Ok(None);
     };
     let mut destination = file.into_path().map_err(|e| e.to_string())?;
-    if bundle && destination.extension().is_none() {
-        destination.set_extension("zip");
+    if let (None, Some((_, extension))) = (destination.extension(), format) {
+        destination.set_extension(extension);
     }
     Ok(Some(destination))
 }
@@ -496,7 +521,8 @@ async fn save_asset(
     filename: String,
 ) -> Result<Option<Value>, Value> {
     tauri::async_runtime::spawn_blocking(move || {
-        let Some(destination) = pick_export_destination(&app, &filename, path.ends_with("/bundle"))
+        let bundle = path.ends_with("/bundle") || path.ends_with("/backup") || path.ends_with("/parts.zip");
+        let Some(destination) = pick_export_destination(&app, &filename, bundle)
             .map_err(|error| ipc_error("export_location_failed", &error))? else {
             return Ok(None);
         };
@@ -581,6 +607,7 @@ fn main() {
             workbench_request,
             engine_operation_status,
             choose_tools,
+            choose_repair_model,
             migration_source,
             migration_action,
             save_asset,

@@ -29,7 +29,7 @@ class ExportLocation:
     def __init__(self, workspace):
         self.workspace = workspace
         self.config = workspace / 'production' / 'export-location.json'
-        self.protected = (workspace / 'production', workspace / 'imported')
+        self.protected = (workspace / 'production', workspace / 'imported', workspace / 'repair')
 
     def current(self):
         configured = self.config.is_file()

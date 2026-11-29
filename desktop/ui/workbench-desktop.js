@@ -4,25 +4,32 @@
   const workspace = byId('desktop-workspace');
   const settings = byId('cloud-settings');
   const preferences = window.fablePreferences;
-  const printing = byId('desktop-printing');
+  const repair = byId('desktop-repair');
+  const workbenchMenu = byId('desktop-mode-menu');
+  const workbenchChoices = [...workbenchMenu.querySelectorAll('[data-select-workbench]')];
   const form = byId('create');
   const formActions = form.querySelector('.form-actions');
   const dockContext = byId('desktop-dock-context');
   const save = byId('desktop-save');
+  const sendRepair = byId('desktop-send-repair');
+  const assetSendRepair = byId('desktop-asset-send-repair');
   const menus = [...document.querySelectorAll('.desktop-menu')];
   const commands = new Map([...document.querySelectorAll('[data-command]')].map(button => [button.dataset.command, button]));
-  const tabs = [...document.querySelectorAll('.desktop-inspector-tabs [role="tab"]')];
+  const tabs = [...byId('desktop-inspector').querySelectorAll('[role="tab"]')];
   const compact = matchMedia('(max-width: 1060px)');
   const narrow = matchMedia('(max-width: 750px)');
   let sidebarOpen = readPreference('left-open') !== 'false';
   let inspectorOpen = readPreference('right-open') !== 'false';
   let compactInspector = !narrow.matches && !location.hash;
   let currentJob;
+  let workbenchArea = readPreference('workbench') === 'repair' ? 'repair' : 'workspace';
+  let sendingRepair = false;
   let submittedDraft = false;
   let dirtyDraft = false;
   let followJobTab = true;
   let firstQueue = true;
   let lastSelection;
+  let repairTitle = '';
   const inspectorTabs = new Map();
 
   byId('start-task').setAttribute('form', form.id);
@@ -46,6 +53,11 @@
       const label = `${open ? '折叠' : '展开'}${name}`;
       button.setAttribute('aria-expanded', String(open));
       button.setAttribute('aria-label', label);
+      if (side === 'right') {
+        const inspector = shell.dataset.area === 'repair' ? 'repair-inspector' : 'desktop-inspector';
+        button.setAttribute('aria-controls', inspector);
+        commands.get(side).setAttribute('aria-controls', inspector);
+      }
       commands.get(side).textContent = label;
     }
   }
@@ -59,7 +71,8 @@
     if (compact.matches) compactInspector = true;
     else inspectorOpen = true;
     updatePanels();
-    selectTab(tab);
+    if (shell.dataset.area === 'repair') window.fableRepair?.showTab(tab);
+    else selectTab(tab);
   }
 
   byId('desktop-toggle-left').addEventListener('click', () => {
@@ -95,7 +108,8 @@
   updatePanels();
 
   function resizePanel(side, initial, minimum, maximum) {
-    const divider = byId(`desktop-${side}-split`);
+    const dividers = [byId(`desktop-${side}-split`)];
+    if (side === 'right') dividers.push(byId('repair-right-split'));
     const variable = side === 'left' ? '--sidebar-width' : '--inspector-width';
     const stored = Number(readPreference(`${side}-width`));
     let width = Number.isFinite(stored) && stored > 0 ? stored : initial;
@@ -103,40 +117,44 @@
       const max = Math.max(minimum, Math.min(maximum, window.innerWidth * (side === 'left' ? .27 : .34)));
       width = Math.round(Math.min(max, Math.max(minimum, value)));
       shell.style.setProperty(variable, `${width}px`);
-      divider.setAttribute('aria-valuemin', minimum);
-      divider.setAttribute('aria-valuemax', Math.floor(max));
-      divider.setAttribute('aria-valuenow', width);
+      for (const divider of dividers) {
+        divider.setAttribute('aria-valuemin', minimum);
+        divider.setAttribute('aria-valuemax', Math.floor(max));
+        divider.setAttribute('aria-valuenow', width);
+      }
     }
     adjust(width);
     window.addEventListener('resize', () => {
       const value = Number(readPreference(`${side}-width`)) || initial;
       adjust(value);
     });
-    let pointer;
-    divider.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0) return;
-      pointer = {x: event.clientX, id: event.pointerId, width};
-      divider.setPointerCapture(event.pointerId);
-      event.preventDefault();
-    });
-    divider.addEventListener('pointermove', (event) => {
-      if (event.pointerId !== pointer?.id) return;
-      const growsToRight = side === 'left' && preferences.get('taskSide') === 'left';
-      adjust(pointer.width + (event.clientX - pointer.x) * (growsToRight ? 1 : -1));
-    });
-    divider.addEventListener('lostpointercapture', () => {
-      if (!pointer) return;
-      pointer = null;
-      savePreference(`${side}-width`, width);
-    });
-    divider.addEventListener('keydown', (event) => {
-      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-      event.preventDefault();
-      const growsToRight = side === 'left' && preferences.get('taskSide') === 'left';
-      const direction = (event.key === 'ArrowRight' ? 1 : -1) * (growsToRight ? 1 : -1);
-      adjust(event.key === 'Home' ? minimum : event.key === 'End' ? maximum : width + 12 * direction);
-      savePreference(`${side}-width`, width);
-    });
+    for (const divider of dividers) {
+      let pointer;
+      divider.addEventListener('pointerdown', (event) => {
+        if (event.button !== 0) return;
+        pointer = {x: event.clientX, id: event.pointerId, width};
+        divider.setPointerCapture(event.pointerId);
+        event.preventDefault();
+      });
+      divider.addEventListener('pointermove', (event) => {
+        if (event.pointerId !== pointer?.id) return;
+        const growsToRight = side === 'left' && preferences.get('taskSide') === 'left';
+        adjust(pointer.width + (event.clientX - pointer.x) * (growsToRight ? 1 : -1));
+      });
+      divider.addEventListener('lostpointercapture', () => {
+        if (!pointer) return;
+        pointer = null;
+        savePreference(`${side}-width`, width);
+      });
+      divider.addEventListener('keydown', (event) => {
+        if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+        event.preventDefault();
+        const growsToRight = side === 'left' && preferences.get('taskSide') === 'left';
+        const direction = (event.key === 'ArrowRight' ? 1 : -1) * (growsToRight ? 1 : -1);
+        adjust(event.key === 'Home' ? minimum : event.key === 'End' ? maximum : width + 12 * direction);
+        savePreference(`${side}-width`, width);
+      });
+    }
   }
 
   resizePanel('left', 218, 180, 352);
@@ -176,22 +194,40 @@
   }
 
   function setArea(area) {
+    const previous = shell.dataset.area;
+    if (area !== 'settings' && area !== workbenchArea) {
+      workbenchArea = area;
+      savePreference('workbench', area);
+    }
     shell.dataset.area = area;
     workspace.hidden = area !== 'workspace';
     byId('desktop-settings').hidden = area !== 'settings';
-    printing.hidden = area !== 'printing';
+    repair.hidden = area !== 'repair';
+    byId('repair-sidebar').hidden = area !== 'repair';
+    byId('generation-sidebar').hidden = area === 'repair';
+    byId('desktop-sidebar').setAttribute('aria-label', area === 'repair' ? '修复项目导航' : '任务导航');
+    byId('repair-printer').hidden = area !== 'repair';
     if (area !== 'settings' && settings.open) settings.close();
-    for (const [id, page] of [['desktop-home', 'workspace'], ['extensions-link', 'printing'], ['open-settings', 'settings']]) {
-      if (area === page) byId(id).setAttribute('aria-current', 'page');
+    for (const [id, selected] of [['desktop-home', area !== 'settings'], ['open-settings', area === 'settings']]) {
+      if (selected) byId(id).setAttribute('aria-current', 'page');
       else byId(id).removeAttribute('aria-current');
     }
-    commands.get('right').disabled = area !== 'workspace';
+    byId('desktop-workbench-name').textContent = workbenchArea === 'repair' ? '修复' : '生成';
+    for (const button of workbenchChoices) {
+      if (button.dataset.selectWorkbench === workbenchArea) button.setAttribute('aria-current', 'page');
+      else button.removeAttribute('aria-current');
+    }
+    byId('desktop-generation-commands').hidden = workbenchArea === 'repair';
+    commands.get('left').disabled = area === 'settings';
+    commands.get('right').disabled = area === 'settings';
     commands.get('save').disabled = area !== 'workspace' || save.hidden;
     updateCaption();
+    updatePanels();
+    if (area === 'repair' && previous !== area) window.dispatchEvent(new Event('fablespool-repair-open'));
   }
 
   function updateCaption() {
-    const areaName = {settings: '设置', printing: '拓展功能'}[shell.dataset.area];
+    const areaName = {settings: '设置', repair: repairTitle || '打印修复'}[shell.dataset.area];
     const title = areaName || currentJob?.request.title || '新建任务';
     byId('desktop-title').textContent = title;
     byId('desktop-title').title = title;
@@ -207,6 +243,15 @@
         : count ? `已添加 ${count} 张参考图` : '尺寸件可直接按参数生成';
     }
   }
+
+  window.addEventListener('fablespool-repair-caption', ({detail}) => {
+    if (repairTitle === detail) return;
+    repairTitle = detail;
+    if (shell.dataset.area === 'repair') updateCaption();
+  });
+  window.addEventListener('fablespool-repair-inspector', ({detail}) => {
+    if (shell.dataset.area === 'repair') openInspector(detail);
+  });
 
   settings.dataset.docked = 'true';
   const envTab = document.createElement('button');
@@ -229,18 +274,24 @@
   byId('settings-body').append(environment);
 
   byId('open-settings').addEventListener('click', () => setArea('settings'));
-  settings.addEventListener('close', () => { if (!settings.open && shell.dataset.area === 'settings') setArea('workspace'); });
-  byId('extensions-link').addEventListener('click', () => {
-    setArea('printing');
-    window.dispatchEvent(new CustomEvent('fablespool-printing-open', {detail: {asset: selectedRun()}}));
-    byId('back-to-workbench').focus();
+  settings.addEventListener('close', () => { if (!settings.open && shell.dataset.area === 'settings') setArea(workbenchArea); });
+  for (const button of workbenchChoices) {
+    button.addEventListener('click', () => {
+      setArea(button.dataset.selectWorkbench);
+      workbenchMenu.open = false;
+      workbenchMenu.querySelector('summary').focus();
+    });
+  }
+  byId('repair-print-history').addEventListener('toggle', (event) => {
+    if (event.currentTarget.open) {
+      window.dispatchEvent(new CustomEvent('fablespool-printing-open', {detail: {asset: selectedRun()}}));
+    }
   });
   function goToWorkbench() {
-    setArea('workspace');
-    byId(currentJob ? 'preview-heading' : 'main').focus();
+    setArea(workbenchArea);
+    byId(workbenchArea === 'repair' ? 'repair-heading' : currentJob ? 'preview-heading' : 'main').focus();
   }
   byId('desktop-home').addEventListener('click', goToWorkbench);
-  byId('back-to-workbench').addEventListener('click', goToWorkbench);
   byId('desktop-settings-back').addEventListener('click', goToWorkbench);
   document.querySelector('.skip-link').addEventListener('click', (event) => {
     event.preventDefault();
@@ -312,9 +363,9 @@
       closeMenus(event.target.closest('.desktop-menu'));
     });
   }
-  document.querySelector('.desktop-stage').addEventListener('click', () => {
+  for (const stage of document.querySelectorAll('.desktop-stage')) stage.addEventListener('click', () => {
     if (!compact.matches || !compactInspector) return;
-    const hadFocus = byId('desktop-inspector').contains(document.activeElement);
+    const hadFocus = stage.parentElement.querySelector('.desktop-inspector').contains(document.activeElement);
     compactInspector = false;
     updatePanels();
     if (hadFocus) byId('desktop-toggle-right').focus();
@@ -323,6 +374,33 @@
     openInspector('log');
     selectTab('log', true);
     byId('desktop-tab-log').focus();
+  });
+  sendRepair.addEventListener('click', async () => {
+    const job = currentJob;
+    if (!job || sendingRepair) return;
+    const notice = byId('desktop-notice');
+    sendingRepair = true;
+    sendRepair.disabled = assetSendRepair.disabled = true;
+    notice.textContent = '正在复制模型到修复项目…';
+    try {
+      const project = await window.fableDesktop.request('/api/repair/from-job', {id: job.id});
+      if (currentJob?.id === job.id) notice.textContent = '已送去修复。';
+      if (currentJob?.id === job.id && shell.dataset.area === 'workspace') {
+        setArea('repair');
+        byId('repair-heading').focus();
+        await window.fableRepair.select(project.id);
+      }
+    } catch (error) {
+      if (currentJob?.id === job.id) notice.textContent = error.message;
+    } finally {
+      sendingRepair = false;
+      sendRepair.disabled = assetSendRepair.disabled = false;
+    }
+  });
+  assetSendRepair.addEventListener('click', () => sendRepair.click());
+  window.addEventListener('fablespool-repair-source', ({detail}) => {
+    setArea('workspace');
+    location.hash = detail;
   });
   form.addEventListener('input', () => { submittedDraft = false; dirtyDraft = true; });
   form.addEventListener('reset', () => { submittedDraft = false; dirtyDraft = false; });
@@ -353,7 +431,10 @@
       }
     } else if (event.ctrlKey && !event.altKey && !event.shiftKey && ['n', 'f'].includes(key)) {
       event.preventDefault();
-      if (key === 'n') newTask();
+      if (shell.dataset.area === 'repair') {
+        if (key === 'n') byId('repair-import').click();
+        else byId('repair-search').focus();
+      } else if (key === 'n') newTask();
       else searchTasks();
     } else if (event.ctrlKey && event.shiftKey && key === 's' && shell.dataset.area === 'workspace') {
       const save = byId('desktop-save').querySelector('a');
@@ -365,13 +446,12 @@
         event.preventDefault();
         menu.open = false;
         menu.querySelector('summary').focus();
-      } else if (narrow.matches && sidebarOpen) {
+      } else if (shell.dataset.area === 'workspace' && narrow.matches && sidebarOpen) {
         sidebarOpen = false;
         updatePanels();
         byId('desktop-toggle-left').focus();
       } else if (shell.dataset.area === 'settings') settings.close();
-      else if (shell.dataset.area === 'printing') setArea('workspace');
-      else if (compact.matches && compactInspector) {
+      else if (shell.dataset.area === 'workspace' && compact.matches && compactInspector) {
         compactInspector = false;
         updatePanels();
         byId('desktop-toggle-right').focus();
@@ -453,6 +533,9 @@
     byId('desktop-draft-action').hidden = !draft;
     byId('create-message').hidden = !draft;
     byId('desktop-run-actions').hidden = draft;
+    sendRepair.hidden = !(['completed', 'awaiting_slice', 'sliced', 'printed'].includes(job?.status) &&
+      job.artifacts?.some(name => /^(?:model|part|bust)\.stl$|^(?:asset|preview|raw)\.glb$/.test(name)));
+    assetSendRepair.hidden = sendRepair.hidden;
     save.hidden = true;
     save.replaceChildren();
     commands.get('save').disabled = true;
@@ -506,4 +589,5 @@
     draftEdited: () => dirtyDraft,
     followLog: byId('desktop-follow-log'),
   };
+  document.addEventListener('DOMContentLoaded', () => setArea(workbenchArea), {once: true});
 })();

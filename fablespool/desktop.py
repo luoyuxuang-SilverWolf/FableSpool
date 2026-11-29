@@ -186,11 +186,13 @@ def main():
                     raise ValueError(message)
 
                 handlers.update(dict.fromkeys(
-                    ('workbench', 'select_tools', 'save_asset', 'export_location', 'configure_export_location'), unavailable))
+                    ('workbench', 'select_tools', 'save_asset', 'export_location', 'configure_export_location',
+                     'repair_import'), unavailable))
             else:
                 session.enter_context(production)
                 handlers.update(workbench=production.request, select_tools=production.select_tools,
                                 save_asset=production.save_asset, open_provider=open_provider,
+                                repair_import=production.repair.add,
                                 export_location=production.exports.current,
                                 configure_export_location=production.exports.configure)
                 migration = production.migration
@@ -210,8 +212,10 @@ class BackgroundOperations:
     def start(self, operation, arguments):
         path = arguments.get('path', '')
         route = path.partition('?')[0]
-        if operation not in ('save_asset', 'save_bundle') and not (
+        if operation not in ('save_asset', 'save_bundle', 'repair_import') and not (
                 operation == 'workbench' and (route in ('/api/diagnostics', '/api/cloud-settings/test')
+                    or route == '/api/repair/from-job'
+                    or route.startswith('/api/repair/') and route.endswith(('/analyze', '/apply', '/adopt', '/rollback'))
                     or route.startswith('/api/local-models/') and route.endswith(('/probe', '/smoke')))):
             raise ValueError('此指令不支持后台执行。')
         with self.lock:

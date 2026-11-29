@@ -13,7 +13,7 @@ Copy-Item -Path (Join-Path $project 'fablespool/web/*') -Destination $ui -Recurs
 foreach ($file in @('app.js', 'style.css')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "ui/$file") -Destination $importPage -Force
 }
-foreach ($file in @('workbench-bridge.js', 'migration.js', 'workbench-desktop.js', 'workbench-desktop.css', 'window-chrome.js', 'window-chrome.css', 'desktop-settings.js', 'desktop-settings.css', 'desktop-preferences.js', 'app-mark.png')) {
+foreach ($file in @('workbench-bridge.js', 'migration.js', 'workbench-desktop.js', 'workbench-desktop.css', 'repair-workbench.js', 'repair-workbench.css', 'window-chrome.js', 'window-chrome.css', 'desktop-settings.js', 'desktop-settings.css', 'desktop-preferences.js', 'app-mark.png')) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot "ui/$file") -Destination $ui -Force
 }
 
@@ -48,7 +48,7 @@ if ($shell -match '\{\{[a-z]+\}\}') { throw 'The desktop workbench contains an u
 foreach ($file in @('__init__.py', 'api_errors.py', 'artifacts.py', 'jobs.py', 'progress.py', 'recipes.py', 'model_catalog.py', 'part_assets.py')) {
     Copy-Item -LiteralPath (Join-Path $project "fablespool/$file") -Destination $workerFiles -Force
 }
-foreach ($file in @('asset.py', 'blender.py', 'dimension.FCMacro', 'triposr.py', 'triposg.py', 'quality.py', 'precision_checks.py', 'hunyuan.py')) {
+foreach ($file in @('asset.py', 'blender.py', 'dimension.FCMacro', 'triposr.py', 'triposg.py', 'quality.py', 'print_repair.py', 'precision_checks.py', 'hunyuan.py')) {
     Copy-Item -LiteralPath (Join-Path $project "fablespool/workers/$file") -Destination $workers -Force
 }
 $comfyNodes = Join-Path $workers 'comfy_nodes/FableSpoolGeometry'

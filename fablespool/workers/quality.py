@@ -137,11 +137,10 @@ def measure_bore(surface, target, tolerance):
             'passed': len(diameters) == 12 and all(abs(size - target) <= tolerance + 1e-6 for size in diameters)}
 
 
-def compare(before, after, openings=None, exact=False):
+def compare(before, after, openings=None, exact=False, limits=None):
     openings = openings or {}
     height_mm = measured_dimensions(before, [None] * 3, 0)['dimensions_mm'][2]
-    p95_limit = .015 if exact else height_mm * .0015
-    max_limit = .05 if exact else height_mm * .005
+    p95_limit, max_limit = limits or ((.015, .05) if exact else (height_mm * .0015, height_mm * .005))
     common = before.keys() & after.keys()
     missing = sorted(before.keys() - after.keys())
     added = sorted(after.keys() - before.keys())
