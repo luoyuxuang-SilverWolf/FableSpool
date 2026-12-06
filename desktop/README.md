@@ -18,7 +18,7 @@
 
 ## 本机开发
 
-准备 x64 Rust MSVC 工具链、Visual Studio C++ Build Tools、WebView2、Node.js 22 和 Python 3.13 x64。首次构建在项目根目录执行以下命令。
+准备 x64 Rust MSVC 工具链、Visual Studio C++ Build Tools、WebView2、Node.js 22 和 Python 3.13 x64。源码放在较短的路径下，避免 Windows 路径长度限制。首次构建在项目根目录执行以下命令。
 
 ```powershell
 npm.cmd ci --prefix desktop

@@ -19,6 +19,16 @@ INTERSECTION_SECONDS = 15
 SEAM_WELD_M = .0000001
 
 
+def degenerate_face(face, area_epsilon):
+    if face.calc_area() > area_epsilon:
+        return False
+    # Blender's float32 area calculation can round small faces far from the origin to zero.
+    points = np.array([tuple(vertex.co) for vertex in face.verts], dtype=np.float64)
+    edges = points[1:] - points[0]
+    area_vector = np.cross(edges[:-1], edges[1:]).sum(axis=0)
+    return float(np.linalg.norm(area_vector)) * .5 <= area_epsilon
+
+
 def topology(obj, *, area_epsilon=1e-15):
     mesh = bmesh.new()
     try:
@@ -40,7 +50,7 @@ def topology(obj, *, area_epsilon=1e-15):
             'nonmanifold_edges': sum(not edge.is_manifold for edge in mesh.edges),
             'nonmanifold_vertices': sum(not vertex.is_manifold for vertex in mesh.verts),
             'inconsistent_normals': sum(edge.is_manifold and not edge.is_contiguous for edge in mesh.edges),
-            'degenerate_faces': sum(face.calc_area() <= area_epsilon for face in mesh.faces),
+            'degenerate_faces': sum(degenerate_face(face, area_epsilon) for face in mesh.faces),
             'loose_vertices': sum(not vertex.link_faces for vertex in mesh.verts),
             'components': components,
         }

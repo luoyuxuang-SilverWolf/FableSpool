@@ -19,6 +19,18 @@ def seed(root):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from fablespool.workers import quality
 
+    readback_mesh = bpy.data.meshes.new('STL area precision')
+    readback_mesh.from_pydata([
+        (28.253877639770508, 8.418501853942871, 70.73918914794922),
+        (28.25336456298828, 8.418465614318848, 70.73918914794922),
+        (28.25336456298828, 8.418501853942871, 70.73908996582031),
+        (0., 0., 0.), (1., 0., 0.), (2., 0., 0.),
+    ], [], [(0, 1, 2), (3, 4, 5)])
+    readback_obj = bpy.data.objects.new('STL area precision', readback_mesh)
+    assert quality.topology(readback_obj, area_epsilon=1e-9)['degenerate_faces'] == 1
+    bpy.data.objects.remove(readback_obj)
+    bpy.data.meshes.remove(readback_mesh)
+
     triangles = quality.Surface(np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
                                           [.2, .2, -1.], [.2, .2, 1.], [.7, .2, 0.]]),
                                 np.array([[0, 1, 2], [3, 4, 5]]))
