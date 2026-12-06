@@ -7,7 +7,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from fablespool.artifacts import available_artifacts, committed_outputs, required_outputs, validate_snapshot
+from fablespool.artifacts import available_artifacts, committed_outputs, publish_outputs, required_outputs, validate_snapshot
 from fablespool.jobs import MESHY_MODEL, TOKENHUB_MULTIVIEW, TRIPO_MODEL, JobStore, parse_request, timestamp
 from fablespool.workflow import (MESHY_MULTI_IMAGE, TOKENHUB_URL, TRIPO_URL, TRIPO_VERSION, EndpointHTTPError,
                                 Settings, WorkflowError, run_job)
@@ -30,10 +30,11 @@ class PipelineTest(unittest.TestCase):
         self.store = JobStore(directory.name)
         self.settings = Settings({'FABLE_BLENDER': 'blender'})
 
-    def create(self, mode='local'):
+    def create(self, mode='cloud_api', *, legacy_local=False):
         request, images = parse_request(form(mode))
-        workflow = {'1': {'class_type': 'LoadImage', 'inputs': {'image': 'FABLE_FRONT'}}}
-        return self.store.create(request, self.settings.models(mode, 'figurine'), images, workflow)
+        if legacy_local:
+            request['mode'] = mode = 'local'
+        return self.store.create(request, self.settings.models(mode, 'figurine'), images)
 
     def finish(self, command, directory, *_):
         self.assertIn('--background', command)
@@ -160,42 +161,43 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(self.store.retry(job['id'])['status'], 'queued')
 
     def test_local_generation_retains_task_sizes_and_requires_print_checks_in_order(self):
-        job = self.create()
+        request, images = parse_request(dict(form(), pipeline='asset', tolerance_mm=0.15, description='保留细节'))
+        job = self.store.create(request, self.settings.models('local', 'figurine'), images)
         directory = self.store.directory(job['id'])
 
         def local_api(url, payload=None, **_):
-            if url.endswith('/api/generate'):
-                self.assertEqual(payload['keep_alive'], 0)
-                return {'response': '{"summary":"规划","checks":[]}'}
-            if url.endswith('/prompt'):
-                self.assertEqual(payload['prompt']['1']['inputs']['image'], 'upload.png')
-                return {'prompt_id': 'job-1'}
-            if url.endswith('/history/job-1'):
-                return {'job-1': {'outputs': {'22': {'3d': [{'filename': 'result.glb', 'type': 'output'}]}}}}
-            raise AssertionError(url)
+            self.assertTrue(url.endswith('/api/generate'))
+            self.assertEqual(payload['keep_alive'], 0)
+            return {'response': '{"summary":"规划","checks":[],"rig_profile":"bust"}'}
 
-        with patch('fablespool.workflow.comfy_upload', return_value='upload.png'), \
-                patch('fablespool.workflow.json_api', side_effect=local_api), \
-                patch('fablespool.workflow.fetch', return_value=GLB), \
-                patch('fablespool.workflow.shutil.which', return_value=None), \
-                patch('fablespool.workflow.run_tool', side_effect=self.finish):
+        def produce(_settings, active, run, _enter, _complete, _persist):
+            staging = run / '.fixture-output'
+            staging.mkdir()
+            for name in required_outputs(active['request']):
+                (staging / name).write_bytes(GLB if name == 'preview.glb' else b'mock')
+            publish_outputs(run, staging, active)
+
+        with patch('fablespool.workflow.json_api', side_effect=local_api), \
+                patch('fablespool.precision.run_precision', side_effect=produce) as precision:
             run_job(self.settings, self.store, self.store.claim())
+            precision.assert_called_once()
         saved = self.store.get(job['id'])
-        self.assertEqual(saved['status'], 'awaiting_slice', saved['error'])
-        self.assertEqual(saved['request']['height_mm_including_base'], 100)
-        self.assertEqual(saved['details']['comfy_prompt_id'], 'job-1')
-        self.assertEqual((directory / 'raw.glb').read_bytes(), GLB)
+        self.assertEqual(saved['status'], 'completed', saved['error'])
+        self.assertEqual(saved['request']['height_mm'], 100)
+        self.assertEqual((directory / 'preview.glb').read_bytes(), GLB)
         snapshot = json.loads((directory / 'task.json').read_text(encoding='utf-8'))
         self.assertEqual(snapshot['schema_version'], 1)
         self.assertEqual(snapshot['job_id'], job['id'])
         self.assertEqual(snapshot['input_files']['front']['sha256'], hashlib.sha256(base64.b64decode(PNG)).hexdigest())
         manifest = json.loads((directory / 'artifacts.json').read_text(encoding='utf-8'))
         self.assertEqual([item['name'] for item in manifest['outputs']], list(required_outputs(saved['request'])))
-        self.assertTrue(all(item['sha256'] == hashlib.sha256(b'mock').hexdigest() for item in manifest['outputs']))
+        self.assertTrue(all(item['sha256'] == hashlib.sha256((directory / item['name']).read_bytes()).hexdigest()
+                            for item in manifest['outputs']))
+        self.store.configure_print(job['id'], {'nozzle_mm': 0.4, 'layer_height_mm': 0.16, 'material': 'PLA'})
         with self.assertRaises(ValueError):
             self.store.mark(job['id'], 'printed', 'oops')
         self.store.mark(job['id'], 'sliced', '逐层检查通过')
-        self.assertEqual(self.store.mark(job['id'], 'printed', '试装通过')['status'], 'printed')
+        self.assertEqual(self.store.mark(job['id'], 'printed', '试装通过')['details']['printing']['status'], 'printed')
 
     def test_uncertain_cloud_submit_requires_consent_after_restart(self):
         job = self.create('cloud_api')
@@ -355,39 +357,17 @@ class PipelineTest(unittest.TestCase):
         })
         self.assertEqual(remote.call_args_list[1].args[2], {'model': 'hy-3d-3.1', 'id': 'native-one'})
 
-    def test_local_worker_restart_queries_the_saved_prompt(self):
-        job = self.create()
+    def test_local_worker_restart_does_not_resume_the_retired_flow(self):
+        job = self.create(legacy_local=True)
         directory = self.store.directory(job['id'])
-
-        def interrupted(url, payload=None, **_):
-            if url.endswith('/api/generate'):
-                return {'response': '{"summary":"规划","checks":[]}'}
-            if url.endswith('/prompt'):
-                return {'prompt_id': 'saved-local-123'}
-            raise KeyboardInterrupt
-
-        with patch('fablespool.workflow.comfy_upload', return_value='upload.png'), \
-                patch('fablespool.workflow.json_api', side_effect=interrupted), \
-                patch('fablespool.workflow.shutil.which', return_value=None), self.assertRaises(KeyboardInterrupt):
-            run_job(self.settings, self.store, self.store.claim())
-        saved = self.store.get(job['id'])
-        self.assertEqual((saved['status'], saved['stage']), ('running', 'geometry'))
-        self.assertEqual(saved['details']['comfy_prompt_id'], 'saved-local-123')
+        self.store.update(job['id'], 'running', 'geometry', {'comfy_prompt_id': 'saved-local-123'})
         inputs_before = (directory / 'task.json').read_bytes()
-
-        def resume(url, **_):
-            self.assertTrue(url.endswith('/history/saved-local-123'), url)
-            return {'saved-local-123': {'outputs': {'one': {'models': [{'filename': 'model.glb'}]}}}}
-
         restarted = JobStore(self.store.root)
         restarted.recover()
-        with patch('fablespool.workflow.json_api', side_effect=resume), \
-                patch('fablespool.workflow.fetch', return_value=GLB), \
-                patch('fablespool.workflow.shutil.which', return_value=None), \
-                patch('fablespool.workflow.run_tool', side_effect=self.finish):
-            run_job(self.settings, restarted, restarted.claim())
-        saved = restarted.get(job['id'])
-        self.assertEqual(saved['status'], 'awaiting_slice', saved['error'])
+        self.assertIsNone(restarted.claim())
+        with self.assertRaisesRegex(ValueError, '停止调度'):
+            restarted.retry(job['id'])
+        self.assertEqual(restarted.get(job['id'])['details']['comfy_prompt_id'], 'saved-local-123')
         self.assertEqual((directory / 'task.json').read_bytes(), inputs_before)
 
     def test_failed_export_is_private_and_committed_export_survives_restart(self):
@@ -425,7 +405,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(committed_outputs(directory, saved), ())
 
     def test_completed_legacy_runs_keep_original_downloads(self):
-        job = self.create()
+        job = self.create(legacy_local=True)
         directory = self.store.directory(job['id'])
         (directory / 'task.json').write_text('{}')
         self.finish(['--background'], directory)

@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from .artifacts import file_digest, write_json
 from .jobs import timestamp
-from .workflow import (TOKENHUB_MODELS, EndpointHTTPError, WorkflowError, json_api, meshy_request, tencent,
+from .workflow import (FAL_ROUTE, TOKENHUB_MODELS, EndpointHTTPError, WorkflowError, fal_request, json_api, meshy_request, tencent,
                        tokenhub_request, tripo_request)
 
 
@@ -18,9 +18,10 @@ FIELDS = {
     'tokenhub': ('tokenhub_key', 'tokenhub_model', 'tokenhub_face_count'),
     'meshy': ('meshy_key',),
     'tripo': ('tripo_key',),
+    'fal': ('fal_key',),
     'tencent': ('tencent_id', 'tencent_key', 'tencent_region', 'tencent_model', 'face_count'),
 }
-SECRETS = {'ali_key', 'tencent_id', 'tencent_key', 'tokenhub_key', 'meshy_key', 'tripo_key'}
+SECRETS = {'ali_key', 'tencent_id', 'tencent_key', 'tokenhub_key', 'meshy_key', 'tripo_key', 'fal_key'}
 DASHSCOPE_HOSTS = {'dashscope.aliyuncs.com', 'dashscope-intl.aliyuncs.com',
                    'dashscope-us.aliyuncs.com', 'cn-hongkong.dashscope.aliyuncs.com'}
 
@@ -106,6 +107,7 @@ class CloudSettings:
         self.lock = Lock()
         self.overrides = {}
         self.history = []
+        self.revision = uuid4().hex
         self.windows = os.name == 'nt'
         self.load_error = False
         if self.windows and self.path.exists():
@@ -142,6 +144,7 @@ class CloudSettings:
                 raise ValueError('Invalid cloud settings history')
         self.overrides = overrides
         self.history = history
+        self.revision = uuid4().hex
 
     def _settings(self, overrides):
         current = copy(self.base)
@@ -152,6 +155,10 @@ class CloudSettings:
     def effective(self):
         with self.lock:
             return self._settings(self.overrides)
+
+    def effective_with_revision(self):
+        with self.lock:
+            return self._settings(self.overrides), self.revision
 
     def _public(self):
         current = self._settings(self.overrides)
@@ -197,6 +204,7 @@ class CloudSettings:
             self._write_blob(protect(json.dumps(saved).encode('utf-8'), encrypt=True))
         self.overrides = overrides
         self.history = history
+        self.revision = uuid4().hex
         self.load_error = False
 
     def import_migration(self, folder):
@@ -259,6 +267,7 @@ class CloudSettings:
             else:
                 self.path.unlink(missing_ok=True)
                 self.overrides, self.history = {}, []
+                self.revision = uuid4().hex
             self.load_error = False
             return 'restored'
 
@@ -267,7 +276,7 @@ class CloudSettings:
         with self.lock:
             current = self._settings({**self.overrides, **changes})
         probes = {'dashscope': probe_dashscope, 'tokenhub': probe_tokenhub, 'meshy': probe_meshy,
-                  'tripo': probe_tripo, 'tencent': probe_tencent}
+                  'tripo': probe_tripo, 'fal': probe_fal, 'tencent': probe_tencent}
         return probes[provider](current)
 
 
@@ -357,6 +366,20 @@ def probe_meshy(settings):
     if type(balance) is not int or balance < 0:
         return result('limited', 'Meshy 已响应，积分余额暂不可读。')
     return result('connected', 'Meshy 鉴权通过，可用积分 {}。'.format(balance))
+
+
+def probe_fal(settings):
+    try:
+        fal_request(settings, FAL_ROUTE + '/requests/00000000-0000-0000-0000-000000000000/status', timeout=10)
+    except EndpointHTTPError as error:
+        if error.status in (401, 403):
+            return result('error', 'fal 拒绝访问，请核对 API Key 与端点权限。')
+        if error.status == 404:
+            return result('limited', 'fal 已响应，测试编号不存在。实际生成权限以提交结果为准。')
+        return result('error', 'fal 连接测试失败。' + str(error))
+    except WorkflowError as error:
+        return result('error', str(error))
+    return result('limited', 'fal 队列已响应。实际生成权限以提交结果为准。')
 
 
 def probe_tripo(settings):

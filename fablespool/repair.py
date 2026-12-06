@@ -14,6 +14,7 @@ from .desktop import job_id
 from .exports import save_files
 from .jobs import timestamp
 from .progress import event, recent_events
+from .recipes import compatible
 from .workflow import WORKERS, WorkflowError, run_tool
 
 
@@ -21,9 +22,20 @@ MODEL_FORMATS = {'.stl', '.obj', '.glb', '.3mf'}
 JOB_MODELS = ('model.stl', 'part.stl', 'bust.stl', 'asset.glb', 'preview.glb', 'raw.glb')
 REPAIR_PROJECT = re.compile(r'/api/repair/([a-f0-9]{32})(?:/(analyze|apply|adopt|rollback|trial|progress))?')
 REPAIR_FILES = re.compile(r'/api/repair/([a-f0-9]{32})(?:/([a-f0-9]{32}))?/(model\.(?:stl|3mf)|backup|parts\.zip)')
-STEPS = {'cleanup', 'normals', 'holes', 'fragments', 'remesh', 'union'}
+STEPS = {'cleanup', 'normals', 'holes', 'intersections', 'fragments', 'remesh', 'union'}
 MAX_INPUT = 256 * 1024 * 1024
 A1_DIRECTIONS = ('Z+', 'Z-', 'Y+', 'Y-', 'X+', 'X-')
+
+
+def repair_job_asset(job, files):
+    if not compatible(job['request']):
+        return None
+    if job['status'] in FINAL_STATES:
+        return next((name for name in JOB_MODELS if name in files), None)
+    if (job['status'] in ('blocked', 'failed') and job['request']['kind'] == 'figurine' and
+            job['stage'] not in ('plan', 'references', 'geometry') and 'raw.glb' in files):
+        return 'raw.glb'
+    return None
 
 
 def repair_options(value):
@@ -136,10 +148,10 @@ class RepairWorkspace:
     def from_job(self, identifier):
         job = self.store.get(job_id(identifier))
         directory = self.store.directory(identifier).resolve()
-        if job['status'] not in FINAL_STATES or directory.parent != self.store.runs.resolve():
-            raise ValueError('请从已完成的生成任务送修。')
+        if directory.parent != self.store.runs.resolve():
+            raise ValueError('任务模型路径无效。')
         files = available_artifacts(directory, job)
-        name = next((name for name in JOB_MODELS if name in files), None)
+        name = repair_job_asset(job, files)
         if not name:
             raise ValueError('这个生成任务没有可送修的模型。')
         names = (name, 'base.stl') if name == 'bust.stl' and 'base.stl' in files else (name,)
@@ -193,7 +205,13 @@ class RepairWorkspace:
             path = (folder / journal).resolve()
             if path.parent == folder:
                 entries = recent_events(path) or entries
-        return {**self.operation_view(item), 'events': entries}
+        state = self.operation_view(item)
+        if entries:
+            state['stage'] = entries[-1]['stage']
+            state.setdefault('message', entries[-1]['message'])
+        if state['state'] == 'completed':
+            state['percentage'] = 100
+        return {**state, 'events': entries}
 
     def view(self, identifier):
         item = self.record(identifier)
@@ -209,11 +227,27 @@ class RepairWorkspace:
                 revision = self.revision(folder, version)
                 report = json.loads((revision / 'report.json').read_text(encoding='utf-8'))
                 file = revision / (name + '.glb')
-                item['versions'][role] = {'id': version, 'report': report}
+                files = []
+                if role == 'adopted':
+                    try:
+                        checks = json.loads((revision / 'checks.json').read_text(encoding='utf-8'))
+                        files = [name for name in ('model.stl', 'model.3mf', 'assembly.json')
+                                 if name in checks and file_size(revision / name)]
+                    except (OSError, ValueError, TypeError):
+                        pass
+                item['versions'][role] = {'id': version, 'report': report, 'files': files}
                 if complete_glb(file):
                     route = f'/api/repair/{identifier}/{version}/{name}.glb'
                     item['preview'][role] = route
                     assets[route] = str(file)
+        if 'original' not in item['preview']:
+            for source, _ in self.original_files(folder, item):
+                valid = complete_glb(source) if source.suffix == '.glb' else file_size(source) > 0
+                if valid:
+                    route = f'/api/repair/{identifier}/{source.name}'
+                    item['preview']['original'] = route
+                    assets[route] = str(source)
+                    break
         if item['latest']:
             item['report'] = item['versions']['original']['report']
         return {'value': item, 'assets': assets}
@@ -283,7 +317,7 @@ class RepairWorkspace:
             write_json(output / 'checks.json', {name: (file_size(output / name), file_digest(output / name)) for name in files})
             revision = uuid4().hex
             output.rename(self.revision(folder, revision))
-            published = {**item, 'latest': revision}
+            published = {**item, 'latest': revision, 'options': options}
             message = '检测完成，可以开始修复。'
             if apply:
                 published['candidate'] = revision
@@ -297,7 +331,7 @@ class RepairWorkspace:
             event(scratch, 'output', message)
             finished = timestamp()
             published.update(updated=finished, operation={**operation, 'state': 'completed', 'finished': finished,
-                             'events': recent_events(scratch)})
+                             'message': message, 'events': recent_events(scratch)})
             self.write_record(folder, published)
             return {'id': identifier}
         except (ValueError, OSError, WorkflowError, KeyError, TypeError) as error:

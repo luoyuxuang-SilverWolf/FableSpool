@@ -17,7 +17,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 from .artifacts import file_digest, file_size, write_json
-from .jobs import LOCAL_CUSTOM, LOCAL_TRIPOSR, LOCAL_TURBO
+from .jobs import LOCAL_TRIPOSR, LOCAL_TURBO
 from .model_catalog import LOCAL_CAPABILITIES, LOCAL_TRIPOSG, needs_comfy
 from .model_files import MAIN_SOURCES, MODEL_FILES, SOURCES
 from .model_readiness import environment_check, gpu_info, smoke_geometry
@@ -146,17 +146,13 @@ class LocalModels:
     def in_use(self):
         with self.store.connection() as db:
             rows = db.execute("SELECT request, models FROM jobs WHERE status IN ('queued', 'running') AND "
-                              "current_workflow(request) AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1)")
+                              "can_execute(request) AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1)")
             selected = set()
             for row in rows:
                 task, models = json.loads(row['request']), json.loads(row['models'])
                 if task['mode'] == 'local' and task['kind'] == 'figurine':
                     identifier = models.get('local_model') or task.get('local_model')
-                    if identifier is None and '自定义' in models.get('geometry', ''):
-                        identifier = LOCAL_CUSTOM
                     selected.add(identifier or LOCAL_TURBO)
-        if LOCAL_CUSTOM in selected:
-            selected.update(key for key in MODEL_FILES if needs_comfy(key))
         return selected
 
     def removal(self, directory, assets):
@@ -245,11 +241,15 @@ class LocalModels:
                     raise ValueError('有排队或运行中的任务使用此模型，请在任务结束后删除。')
                 self.remove(directory, assets, body.get('confirmation'))
                 self.transfers.pop(key, None)
-            else:
+            elif action in ('download', 'repair'):
+                if action == 'repair' and identifier in self.in_use():
+                    raise ValueError('有排队或运行中的任务使用此模型，请在任务结束后修复权重。')
                 source = body.get('source', 'auto')
                 if source not in ('auto', *MAIN_SOURCES):
                     raise ValueError('请选择支持的下载来源。')
-                self.start(key, assets, source)
+                self.start(key, assets, source, repair=action == 'repair')
+            else:
+                raise ValueError('未知的模型操作。')
             return self.status(settings)
 
     def profile(self):
@@ -365,22 +365,24 @@ class LocalModels:
                 except OSError:
                     record['message'] = '检查结果暂时无法写入工作区。'
 
-    def start(self, key, assets, source):
+    def start(self, key, assets, source, *, repair=False):
         identifier, directory = key
         directory.mkdir(parents=True, exist_ok=True)
         records = self.removal(directory, assets)
         known = {path.relative_to(directory).as_posix(): size for path, size, *_ in records}
-        pending = [asset for asset in assets if known.get(asset.name) != asset.size]
-        if any(asset.name in known for asset in pending):
+        pending = [asset for asset in assets if repair or known.get(asset.name) != asset.size]
+        if not repair and any(asset.name in known for asset in pending):
             raise ValueError('有尺寸不符的同名文件，请确认并删除后再下载。')
         if not pending:
             return
-        remaining = sum(max(0, asset.size - known.get(partial_path(directory / asset.name, asset).relative_to(directory).as_posix(), 0))
-                        for asset in pending)
-        if shutil.disk_usage(directory).free < remaining:
-            raise ValueError('工具目录所在磁盘空间不足。')
+        if not repair:
+            remaining = sum(max(0, asset.size - known.get(partial_path(directory / asset.name, asset).relative_to(directory).as_posix(), 0))
+                            for asset in pending)
+            if shutil.disk_usage(directory).free < remaining:
+                raise ValueError('工具目录所在磁盘空间不足。')
         transfer = self.transfers[key] = Transfer()
         Thread(target=self.download, args=(directory, pending, source, transfer), daemon=True,
+               kwargs={'repair': repair},
                name='local-model-' + identifier).start()
 
     def remove(self, directory, assets, confirmation):
@@ -413,7 +415,7 @@ class LocalModels:
                         pending.rename(original)
                     raise ValueError('无法删除正在占用的模型文件，请重试。') from None
 
-    def download(self, directory, assets, source, transfer):
+    def download(self, directory, assets, source, transfer, *, repair=False):
         outcome, error = 'ready', ''
         try:
             opener = build_opener(PublicDownloadRedirect())
@@ -424,13 +426,33 @@ class LocalModels:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with weight_lock(path):
                     checked_path(path, directory)
-                    if path.is_file():
-                        if file_size(path) == asset.size:
+                    existing = path.is_file()
+                    if existing:
+                        if repair:
+                            transfer.state = 'verifying'
+                        if file_size(path) == asset.size and (not repair or file_digest(path) == asset.sha256):
                             continue
-                        raise DownloadFailed('下载目标有同名文件，请检查工具目录。')
+                        if not repair:
+                            raise DownloadFailed('下载目标有同名文件，请检查工具目录。')
                     part = partial_path(path, asset)
                     checked_path(part, directory)
-                    self.download_file(opener, asset, part, path, source, transfer)
+                    if repair and shutil.disk_usage(directory).free < max(0, asset.size - file_size(part)):
+                        raise DownloadFailed('磁盘空间不足，无法下载替换权重。')
+                    if existing:
+                        staged = path.with_name('.fablespool-verified-' + uuid4().hex)
+                        backup = path.with_name(path.name + '.invalid-' + uuid4().hex[:8])
+                        try:
+                            self.download_file(opener, asset, part, staged, source, transfer)
+                            path.rename(backup)
+                            try:
+                                staged.replace(path)
+                            except OSError:
+                                backup.rename(path)
+                                raise
+                        finally:
+                            staged.unlink(missing_ok=True)
+                    else:
+                        self.download_file(opener, asset, part, path, source, transfer)
         except DownloadPaused:
             outcome = 'paused'
         except DownloadFailed as exc:

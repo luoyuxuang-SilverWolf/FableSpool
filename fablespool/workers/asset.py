@@ -15,10 +15,13 @@ from mathutils import Matrix, Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from fablespool.progress import event, preview_model_path, preview_path
-from fablespool.artifacts import file_digest
+from fablespool.artifacts import GLB_NAME, QUAD_FBX, file_digest, write_json
+from fablespool.cloud_models import TRIPO_P2
 from fablespool.part_assets import extract_parts
-from fablespool.recipes import is_precision
-from fablespool.workers import quality
+from fablespool.recipes import (
+    REPAIR_POLICY, is_cloud_delivery, is_precision, is_print_delivery, repair_input_stage, stage_spec, uses_regional_repair,
+)
+from fablespool.workers import mesh_repair, quality
 
 
 class AssetError(Exception):
@@ -71,6 +74,13 @@ def source_parts(run, task, source=None):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     if task['kind'] == 'dimension':
         bpy.ops.wm.stl_import(filepath=str(run / '.pipeline' / 'cad' / 'part.stl'))
+    elif source and source.suffix == '.fbx':
+        if not source.is_file():
+            raise AssetError('缺少 Tripo 原始 FBX，无法保留四边面。', 'cloud_source_missing')
+        if 'FINISHED' not in bpy.ops.import_scene.fbx(filepath=str(source)):
+            raise AssetError('无法读取 Tripo 原始 FBX。', 'invalid_geometry_file')
+        if not any(face.loop_total == 4 for obj in mesh_parts() for face in obj.data.polygons):
+            raise AssetError('Tripo 原始 FBX 中没有四边面。', 'invalid_geometry_file')
     else:
         import_gltf(source or run / 'raw.glb')
     return flatten_parts()
@@ -98,7 +108,7 @@ def weld_seams(obj):
     try:
         mesh.from_mesh(obj.data)
         before = len(mesh.verts)
-        bmesh.ops.remove_doubles(mesh, verts=list(mesh.verts), dist=.0000001)
+        bmesh.ops.remove_doubles(mesh, verts=list(mesh.verts), dist=quality.SEAM_WELD_M)
         if before != len(mesh.verts):
             mesh.to_mesh(obj.data)
             obj.data.update()
@@ -144,6 +154,8 @@ def assembly(run, task, source=None, stage='assembly'):
         bpy.ops.object.mode_set(mode='OBJECT')
     parts = mesh_parts()
     for index, obj in enumerate(parts, 1):
+        if is_cloud_delivery(task) and task.get('material_mode') != 'original':
+            obj.data.materials.clear()
         obj.name = 'Component {:02d}'.format(index)
         colors = ((.60, .74, .97, 1), (.76, .91, .47, 1), (.91, .65, .43, 1), (.41, .79, .73, 1))
         obj.color = colors[(index - 1) % len(colors)]
@@ -271,14 +283,12 @@ def rigging(run, task, stage='rigging'):
     return {'profile': profile, 'bones': [name for name, *_ in bones], 'bound_components': len(parts)}
 
 
-def rebuild_surface(parts, resolution, defects):
+def rebuild_surface(parts, resolution, affected):
     low, high = bounds(parts)
     voxel = float((high - low).max()) / resolution
     skipped = []
     for obj in parts:
-        issue = defects[obj.name]
-        if not any(issue[name] for name in ('nonmanifold_edges', 'nonmanifold_vertices', 'self_intersections',
-                                           'degenerate_faces')):
+        if obj.name not in affected:
             continue
         if float(np.ptp(coordinates(obj), axis=0).min()) < 3 * voxel:
             skipped.append(obj.name)
@@ -298,7 +308,7 @@ def rebuild_surface(parts, resolution, defects):
     return round(voxel * 1000, 5), skipped
 
 
-def fill_small_holes(mesh, height_m):
+def fill_small_holes(mesh, height_m, *, max_sides=6):
     unseen = {edge for edge in mesh.edges if edge.is_boundary}
     openings = []
     while unseen:
@@ -313,59 +323,143 @@ def fill_small_holes(mesh, height_m):
                         ring.add(adjacent)
                         edges.append(adjacent)
         vertices = {vertex for edge in ring for vertex in edge.verts}
-        if (not 3 <= len(ring) <= 6 or len(vertices) != len(ring)
+        if (not 3 <= len(ring) <= max_sides or len(vertices) != len(ring)
                 or any(sum(edge in ring for edge in vertex.link_edges) != 2 for vertex in vertices)):
             continue
         points = np.array([tuple(vertex.co) for vertex in vertices])
         low, high = points.min(axis=0), points.max(axis=0)
         if float(np.linalg.norm(high - low)) > min(height_m * .025, .003):
             continue
-        result = bmesh.ops.holes_fill(mesh, edges=list(ring), sides=6)
+        result = bmesh.ops.holes_fill(mesh, edges=list(ring), sides=max_sides)
         if result['faces']:
             openings.append({'edge_count': len(ring), 'bounds_m': [low.tolist(), high.tolist()]})
     return openings
 
 
 def close_required(task):
-    return (task['kind'] == 'dimension' or (is_precision(task) and task.get('delivery') == 'print')
+    return (task['kind'] == 'dimension' or is_print_delivery(task)
             or any(word in task['description'] for word in ('闭合', '水密', '无非流形')))
 
 
 def measure_parts(parts, surfaces):
     records = {obj.name: quality.topology(obj) for obj in parts}
-    for name, surface in surfaces.items():
-        records[name]['self_intersections'] = quality.self_intersections(surface)
-    return records
+    intersection = quality.inspect_intersections(surfaces)
+    for name, row in records.items():
+        row['self_intersections'] = (intersection['by_part'][name]
+                                     if intersection['status'] != 'incomplete' else None)
+    return records, intersection
 
 
-def repair(run, task):
+def repair_resume(pipeline, input_hash):
+    try:
+        record = json.loads((pipeline / 'repair-progress.json').read_text(encoding='utf-8'))
+        digest = record['checkpoint_sha256']
+        if not isinstance(digest, str) or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+            return None
+        checkpoint = pipeline / ('repair-progress-' + digest + '.blend')
+        if (record['policy'] == REPAIR_POLICY and record['input_sha256'] == input_hash
+                and digest == file_digest(checkpoint)):
+            return record, checkpoint
+    except (OSError, KeyError, ValueError, TypeError):
+        pass
+    return None
+
+
+def repair_counts(topology, intersections):
+    keys = ('boundary_edges', 'nonmanifold_edges', 'nonmanifold_vertices', 'degenerate_faces', 'inconsistent_normals')
+    return {'intersections': intersections['found_pairs'],
+            **{key: sum(row[key] for row in topology.values()) for key in keys}}
+
+
+def regional_repair(run, parts, baseline, original, original_intersections, target, tolerance,
+                    height_m, progress, expanded):
+    pipeline = run / '.pipeline'
+    filled = progress['filled_openings']
+    topology, intersections = measure_parts(parts, quality.capture(parts))
+    counts = repair_counts(topology, intersections)
+
+    def accept(label):
+        nonlocal counts
+        candidate = quality.capture(parts)
+        revised, scan = measure_parts(parts, candidate)
+        measured = repair_counts(revised, scan)
+        if (scan['status'] == 'incomplete' or measured == counts
+                or any(measured[key] > value for key, value in counts.items())):
+            return False
+        if (any(original[name]['components'] != revised[name]['components'] for name in original)
+                or any(pair not in original_intersections['contacts'] for pair in scan['contacts'])
+                or not quality.measured_dimensions(candidate, target, tolerance)['dimensions_passed']
+                or not quality.compare(baseline, candidate, filled)['passed']):
+            return False
+        rounds = [*progress['rounds'], {'action': label, 'before': counts, 'after': measured}]
+        with TemporaryDirectory(prefix='.repair-progress-', dir=pipeline) as temporary:
+            checkpoint = Path(temporary) / 'progress.blend'
+            bpy.ops.wm.save_as_mainfile(filepath=str(checkpoint), copy=True)
+            digest = file_digest(checkpoint)
+            previous = progress.get('checkpoint_sha256')
+            checkpoint.replace(pipeline / ('repair-progress-' + digest + '.blend'))
+            progress.update(rounds=rounds, checkpoint_sha256=digest)
+            write_json(pipeline / 'repair-progress.json', progress)
+            if previous and previous != digest:
+                try:
+                    (pipeline / ('repair-progress-' + previous + '.blend')).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        event(run, 'repair', '{}通过保形复测 · 自交 {} → {}，边界边 {} → {}，非流形边 {} → {}。'.format(
+            label, counts['intersections'], measured['intersections'], counts['boundary_edges'], measured['boundary_edges'],
+            counts['nonmanifold_edges'], measured['nonmanifold_edges']), min(.80, .52 + len(rounds) * .05))
+        counts = measured
+        return True
+
+    for obj in parts:
+        issues = topology[obj.name]
+        if any(issues[key] for key in ('self_intersections', 'nonmanifold_edges', 'nonmanifold_vertices')):
+            close_boundary = None
+            if expanded and issues['boundary_edges']:
+                close_boundary = lambda mesh: fill_small_holes(mesh, height_m, max_sides=12)
+            mesh_repair.refine_print_mesh(obj, accept, height_m, expanded=expanded, close_boundary=close_boundary)
+
+
+def repair(run, task, *, expanded=False):
     parts = mesh_parts()
     method, voxel_mm, protected = 'cleanup', None, []
     closed = close_required(task)
     precision = is_precision(task)
+    regional = uses_regional_repair(task)
+    pipeline = run / '.pipeline'
+    input_hash = file_digest(pipeline / (repair_input_stage(task) + '.blend'))
     event(run, 'repair', '正在测量源网格的曲面、连通结构和拓扑。', .12)
     baseline = quality.capture(parts)
-    original = measure_parts(parts, baseline)
-    contacts_before = quality.inter_object_contacts(baseline)
+    original, intersections_before = measure_parts(parts, baseline)
+    contacts_before = intersections_before['contacts']
     target, tolerance = target_dimensions(task), task['tolerance_mm']
     height_m = quality.measured_dimensions(baseline, target, tolerance)['dimensions_mm'][2] / 1000
     actions = {'voxel_fine': 384, 'voxel_medium': 256, 'voxel_dense': 512}
-    recovery = run / '.pipeline' / 'recovery.json'
-    if recovery.is_file() and task['kind'] == 'figurine' and closed:
-        selected = json.loads(recovery.read_text(encoding='utf-8')).get('action')
-        if selected in actions:
+    recovery = pipeline / 'recovery.json'
+    if not regional and recovery.is_file() and task['kind'] == 'figurine' and closed:
+        decision = json.loads(recovery.read_text(encoding='utf-8'))
+        selected, affected = decision.get('action'), decision.get('metrics', {}).get('nonmanifold_parts', [])
+        if selected in actions and affected:
             method = selected
             event(run, 'repair', '以 {} 格重建有缺陷的部件。'.format(actions[method]), .30)
-            voxel_mm, protected = rebuild_surface(parts, actions[method], original)
-    event(run, 'repair', '正在清理局部拓扑，保护独立部件和原有孔位。', .46)
-    removed, filled = 0, {}
-    for obj in parts:
+            voxel_mm, protected = rebuild_surface(parts, actions[method], affected)
+    progress_resume = repair_resume(pipeline, input_hash) if regional else None
+    resumed = None
+    if progress_resume:
+        resumed, checkpoint = progress_resume
+        bpy.ops.wm.open_mainfile(filepath=str(checkpoint))
+        parts = mesh_parts()
+        event(run, 'repair', '已载入通过保护检查的定尺网格，处理剩余缺陷。', .46)
+    else:
+        event(run, 'repair', '正在清理局部拓扑，保护独立部件和原有孔位。', .46)
+    removed, filled = (resumed['removed_vertices'], resumed['filled_openings']) if resumed else (0, {})
+    for obj in () if resumed else parts:
         mesh = bmesh.new()
         try:
             mesh.from_mesh(obj.data)
             count = len(mesh.verts)
             if method == 'cleanup':
-                bmesh.ops.remove_doubles(mesh, verts=list(mesh.verts), dist=0.0000001)
+                bmesh.ops.remove_doubles(mesh, verts=list(mesh.verts), dist=quality.SEAM_WELD_M)
                 if precision and original[obj.name]['degenerate_faces']:
                     bmesh.ops.dissolve_degenerate(mesh, edges=list(mesh.edges), dist=.00000025)
             degenerate = [face for face in mesh.faces if face.calc_area() <= 1e-15]
@@ -382,44 +476,81 @@ def repair(run, task):
             obj.data.update()
         finally:
             mesh.free()
-    event(run, 'repair', '正在独立复核候选曲面、尺寸与部件。', .62)
+    progress = None
+    if regional:
+        progress = resumed or {'policy': REPAIR_POLICY, 'input_sha256': input_hash, 'filled_openings': filled,
+                               'removed_vertices': removed, 'rounds': []}
+        event(run, 'repair', '正在定位剩余自交和非流形区域。', .51)
+        regional_repair(run, parts, baseline, original, intersections_before, target, tolerance, height_m, progress, expanded)
+        if progress['rounds']:
+            method = 'regional_repair'
+    event(run, 'repair', '正在独立复核候选曲面、尺寸与部件。', .84 if regional else .62)
     try:
         candidate = quality.capture(parts)
         fidelity = quality.compare(baseline, candidate, filled, exact=task['kind'] == 'dimension')
     except ValueError as error:
-        raise AssetError(str(error), 'asset_fidelity_failed', {'repair_method': method}) from None
-    revised = measure_parts(parts, candidate)
-    contacts_after = quality.inter_object_contacts(candidate)
+        raise AssetError(str(error), 'asset_fidelity_failed', {'repair_method': method,
+                         'repair_issue': 'surface_drift'}) from None
+    revised, intersections_after = measure_parts(parts, candidate)
+    contacts_after = intersections_after['contacts']
     dimension = quality.measured_dimensions(candidate, target, tolerance)
     totals = {key: sum(item[key] for item in revised.values())
               for key in ('nonmanifold_edges', 'nonmanifold_vertices', 'boundary_edges', 'degenerate_faces')}
+    nonmanifold_parts = [name for name, row in revised.items() if row['nonmanifold_edges'] or row['nonmanifold_vertices']]
     connectivity = [name for name in revised if original[name]['components'] != revised[name]['components']]
-    report = {'quality_schema': 1, 'input_sha256': file_digest(run / '.pipeline' /
-              ('refine.blend' if precision else 'rigging.blend')),
+    report = {'quality_schema': 1, 'input_sha256': input_hash,
               'passed': False, **totals, **dimension, 'closed_required': closed, 'repair_method': method,
               'voxel_mm': voxel_mm, 'thin_components_preserved': protected, 'filled_openings': filled,
               'removed_vertices': removed, 'faces': sum(len(obj.data.polygons) for obj in parts),
               'topology_before': original, 'topology_after': revised, 'fidelity': fidelity,
               'contacts_before': contacts_before, 'contacts_after': contacts_after,
-              'connectivity_changed': connectivity}
+              'connectivity_changed': connectivity,
+              'nonmanifold_parts': nonmanifold_parts,
+              'intersections_before': intersections_before, 'intersection_check': intersections_after,
+              **({'repair_rounds': progress['rounds']} if progress else {})}
+
+    def repair_failure(message, code, issue):
+        if regional:
+            affected = {name for pair in intersections_after['contacts'] for name in pair}
+            affected.update(name for name, row in revised.items() if row['self_intersections'] or row['nonmanifold_edges']
+                            or row['nonmanifold_vertices'])
+            report['repair_feedback'] = {
+                'policy': REPAIR_POLICY, 'expanded': expanded, 'can_continue': not expanded
+                and issue in ('self_intersections', 'open_boundaries', 'nonmanifold'),
+                'has_checkpoint': bool(progress['rounds']),
+                'before': repair_counts(original, intersections_before),
+                'remaining': repair_counts(revised, intersections_after),
+                'markers': mesh_repair.defect_markers([part for part in parts if part.name in affected], candidate),
+            }
+        return AssetError(message, code, {**report, 'repair_issue': issue})
+
     if task['kind'] == 'dimension' and task.get('hole_mm'):
         report['bore'] = quality.measure_bore(quality.combined(candidate), task['hole_mm'], tolerance)
         if not report['bore']['passed']:
-            raise AssetError('尺寸件的中心通孔超出公差。', 'asset_fidelity_failed', report)
-    if (not fidelity['passed'] or connectivity
-            or any(pair not in contacts_before for pair in contacts_after)):
-        raise AssetError('候选网格偏离原曲面，或改变了部件的连接关系。', 'asset_fidelity_failed', report)
+            raise AssetError('尺寸件的中心通孔超出公差。', 'asset_fidelity_failed', {**report, 'repair_issue': 'bore'})
+    if connectivity or any(pair not in contacts_before for pair in contacts_after):
+        raise repair_failure('候选改变了部件的连接或接触关系。', 'asset_fidelity_failed', 'connectivity')
     if not dimension['dimensions_passed']:
-        raise AssetError('模型尺寸超出任务指定公差，请检查来源几何。', 'asset_fidelity_failed', report)
+        raise repair_failure('模型尺寸超出任务指定公差，请检查来源几何。', 'asset_fidelity_failed', 'dimensions')
+    if not fidelity['passed']:
+        raise repair_failure('候选网格偏离原曲面，超过保形阈值。', 'asset_fidelity_failed', 'surface_drift')
     if totals['degenerate_faces']:
-        raise AssetError('仍有 {} 个退化面。'.format(totals['degenerate_faces']), 'asset_topology', report)
-    if closed and (
-            totals['nonmanifold_edges'] or totals['nonmanifold_vertices']
-            or any(item['self_intersections'] or item['inconsistent_normals'] for item in revised.values())):
-        raise AssetError('闭合检查未通过 · 开口边 {}，非流形边 {}，自交对 {}。'.format(
-            totals['boundary_edges'], totals['nonmanifold_edges'],
-            sum(item['self_intersections'] for item in revised.values())), 'asset_topology', report)
-    if precision:
+        raise repair_failure('仍有 {} 个退化面。'.format(totals['degenerate_faces']), 'asset_topology', 'degenerate_faces')
+    if closed:
+        pairs = (intersections_after['found_pairs'] if is_print_delivery(task) or task['kind'] == 'dimension'
+                 else sum(intersections_after['by_part'].values()))
+        checks = (
+            (pairs, 'self_intersections', '局部修复后仍发现 {} 对相交的三角面。'.format(pairs)),
+            (intersections_after['status'] == 'incomplete', 'inspection_incomplete', '自交检测达到时限，请分件后复核。'),
+            (totals['boundary_edges'], 'open_boundaries', '局部补洞后仍有 {} 条边界边。'.format(totals['boundary_edges'])),
+            (totals['nonmanifold_edges'] or totals['nonmanifold_vertices'], 'nonmanifold',
+             '仍有 {} 条非流形边、{} 个非流形顶点。'.format(totals['nonmanifold_edges'], totals['nonmanifold_vertices'])),
+            (any(item['inconsistent_normals'] for item in revised.values()), 'normals', '仍有法线不一致的面。'),
+        )
+        for present, issue, message in checks:
+            if present:
+                raise repair_failure(message, 'asset_topology', issue)
+    if precision or is_cloud_delivery(task):
         return {**report, 'passed': True}
     event(run, 'repair', '几何复核通过，正在展开 UV 并检查骨骼权重。', .78)
     for obj in parts:
@@ -601,49 +732,68 @@ def snapshot_model(run, step):
         event(run, step, '阶段 3D 预览暂不可用（{}）。'.format(type(error).__name__), level='warning')
 
 
+def image_textured_parts(parts):
+    return [obj for obj in parts if any(material and material.use_nodes and any(
+        node.type == 'TEX_IMAGE' and node.image for node in material.node_tree.nodes) for material in obj.data.materials)]
+
+
+def digital_checks(parts, task):
+    material = task.get('material_mode')
+    textured = image_textured_parts(parts)
+    uv = all(quality.valid_uv(obj, unit_bounds=material != 'original') for obj in textured)
+    bound = bool(task.get('bind_rig'))
+    binding = all(quality.valid_weights(obj) for obj in parts) if bound else not any(
+        modifier.type == 'ARMATURE' for obj in parts for modifier in obj.modifiers)
+    textures_ok = {'geometry': not textured, 'original': bool(textured),
+                   'reference': len(textured) == len(parts)}[material]
+    return {'mesh_count': len(parts), 'material_mode': material, 'textured_meshes': len(textured),
+            'uv_passed': uv, 'binding_requested': bound, 'binding_passed': binding,
+            'material_passed': textures_ok, 'passed': uv and binding and textures_ok}
+
+
 def verify_export(output, original, task, expected_components, model):
-    bpy.ops.wm.read_factory_settings(use_empty=True)
-    path = str(output / model)
+    path = output / model
     is_stl = model.endswith('.stl')
     try:
-        result = bpy.ops.wm.stl_import(filepath=path) if is_stl else import_gltf(path)
-        if 'FINISHED' not in result:
-            raise ValueError('文件无法重新载入。')
-        parts = mesh_parts()
-        readback = quality.capture(parts, scale=.001 if is_stl else 1)
-        dimension = quality.measured_dimensions(readback, target_dimensions(task), task['tolerance_mm'])
-        surface = quality.combined(readback)
-        fidelity = quality.compare({'delivery': original}, {'delivery': surface}, exact=True)
-        report = {**dimension, 'units': 'mm' if is_stl else 'm', 'fidelity': fidelity, 'passed': False}
-        if not dimension['dimensions_passed'] or not fidelity['passed']:
+        if is_stl:
+            surface, report = quality.verify_stl(
+                path, original, expected_components,
+                check_intersections=is_print_delivery(task) or is_precision(task) or task['kind'] == 'dimension')
+        else:
+            bpy.ops.wm.read_factory_settings(use_empty=True)
+            if 'FINISHED' not in import_gltf(str(path)):
+                raise ValueError('文件无法重新载入。')
+            parts = mesh_parts()
+            surface = quality.combined(quality.capture(parts))
+            report = {'fidelity': quality.compare({'delivery': original}, {'delivery': surface}, exact=True)}
+        dimension = quality.measured_dimensions({'delivery': surface}, target_dimensions(task), task['tolerance_mm'])
+        report.update(**dimension, units='mm' if is_stl else 'm', passed=False)
+        if not dimension['dimensions_passed'] or not report['fidelity']['passed']:
             raise AssetError(model + ' 回读尺寸、姿态或曲面不一致。', 'export_quality_failed', report)
         if task['kind'] == 'dimension' and task.get('hole_mm'):
             report['bore'] = quality.measure_bore(surface, task['hole_mm'], task['tolerance_mm'])
             if not report['bore']['passed']:
                 raise AssetError(model + ' 回读中心通孔超出公差。', 'export_quality_failed', report)
         if is_stl:
-            # Read-back STL vertices are expressed in millimeters. Normalize
-            # before evaluating face area against the worker's meter units.
-            for obj in parts:
-                obj.data.transform(Matrix.Scale(.001, 4))
-            records = (measure_parts(parts, quality.capture(parts)) if is_precision(task) else
-                       {obj.name: quality.topology(obj) for obj in parts})
-            report.update(topology=records, components=sum(row['components'] for row in records.values()))
-            if (report['components'] != expected_components or any(row['degenerate_faces'] for row in records.values())
-                    or (close_required(task) and any(
-                        row['nonmanifold_edges'] or row['nonmanifold_vertices'] or row['inconsistent_normals']
-                        or row.get('self_intersections')
-                        for row in records.values()))):
+            if not report['matched'] or report['degenerate_faces'] or (close_required(task) and not report['closed']):
                 raise AssetError('STL 回读拓扑或部件数量与通过的母版不一致。', 'export_quality_failed', report)
+            inspection = report['intersection_check']
+            if close_required(task) and inspection and inspection['status'] != 'clear':
+                message = ('STL 回读发现相交的三角面。' if inspection['found_pairs'] else
+                           'STL 回读的自交检测达到时限，无法确认通过。')
+                raise AssetError(message, 'export_quality_failed', report)
         elif model == 'asset.glb':
-            has_texture = all(any(material and material.use_nodes and any(
-                node.type == 'TEX_IMAGE' and node.image for node in material.node_tree.nodes)
-                for material in obj.data.materials) for obj in parts)
-            report.update(meshes=len(parts), texture=has_texture,
-                          binding=all(quality.valid_weights(obj) for obj in parts),
-                          uv=all(quality.valid_uv(obj) for obj in parts))
-            if not all(report[key] for key in ('texture', 'binding', 'uv')):
-                raise AssetError('GLB 回读缺少有效纹理、UV 或绑定。', 'export_quality_failed', report)
+            if is_cloud_delivery(task):
+                checks = digital_checks(parts, task)
+                report['digital'] = checks
+                if not checks['passed']:
+                    raise AssetError('GLB 回读的材质、UV 或绑定与交付选项不一致。', 'export_quality_failed', report)
+            else:
+                report.update(meshes=len(parts), texture=len(image_textured_parts(parts)) == len(parts),
+                              binding=all(quality.valid_weights(obj) for obj in parts),
+                              uv=all(quality.valid_uv(obj) for obj in parts))
+                if not all(report[key] for key in ('texture', 'binding', 'uv')):
+                    raise AssetError('GLB 回读缺少有效纹理、UV 或绑定。', 'export_quality_failed', report)
         return {**report, 'passed': True}
     except (RuntimeError, ValueError, OSError) as error:
         raise AssetError(model + ' 回读失败。', 'export_quality_failed',
@@ -653,37 +803,58 @@ def verify_export(output, original, task, expected_components, model):
 def export_asset(run, output, task):
     parts = mesh_parts()
     precision = is_precision(task)
-    printing = precision and task.get('delivery') == 'print'
-    if not printing and any(not quality.valid_uv(obj) for obj in parts):
+    cloud_delivery = is_cloud_delivery(task)
+    printing = is_print_delivery(task)
+    digital = cloud_delivery and not printing
+    material = task.get('material_mode')
+    textured = not printing and (not digital or material != 'geometry')
+    binding = not printing and (not digital or task.get('bind_rig', False))
+    copies_texture = not printing and (not digital or material == 'reference')
+    if digital:
+        checks = digital_checks(parts, task)
+        if not checks['passed']:
+            raise AssetError('模型的原贴图、UV 或骨骼绑定未达到所选交付要求。', 'export_quality_failed', checks)
+    elif not printing and any(not quality.valid_uv(obj) for obj in parts):
         raise AssetError('最终纹理 UV 缺失或越界。', 'export_quality_failed')
     original = quality.combined(quality.capture(parts))
     components = sum(quality.topology(obj)['components'] for obj in parts)
     glb = 'preview.glb' if printing else 'asset.glb'
     result = bpy.ops.export_scene.gltf(filepath=str(output / glb), export_format='GLB',
-                                        export_skins=not printing, export_texcoords=not printing,
-                                        export_materials='NONE' if printing else 'EXPORT')
+                                        export_skins=binding, export_texcoords=textured,
+                                        export_materials='EXPORT' if textured else 'NONE')
     if 'FINISHED' not in result:
         raise AssetError('Blender 未完成 GLB 资产导出。')
-    event(run, 'output', 'GLB 已导出，正在写入 STL 和三向模型预览。', .42)
-    bpy.ops.object.select_all(action='DESELECT')
-    for obj in parts:
-        obj.select_set(True)
-    stl = bpy.ops.wm.stl_export(filepath=str(output / 'model.stl'), export_selected_objects=True, global_scale=1000)
-    if 'FINISHED' not in stl:
-        raise AssetError('Blender 未完成 STL 导出。', 'export_quality_failed')
+    event(run, 'output', 'GLB 已导出，正在写入三向模型预览。' if digital else 'GLB 已导出，正在写入 STL 和三向模型预览。', .42)
+    files = [glb, 'quality.json']
+    if not digital:
+        bpy.ops.object.select_all(action='DESELECT')
+        for obj in parts:
+            obj.select_set(True)
+        stl = bpy.ops.wm.stl_export(filepath=str(output / 'model.stl'), export_selected_objects=True,
+                                   global_scale=1000, ascii_format=False)
+        if 'FINISHED' not in stl:
+            raise AssetError('Blender 未完成 STL 导出。', 'export_quality_failed')
+        files.append('model.stl')
     render_views(output, parts, [('front', (0, -1, 0)), ('left', (-1, 0, 0)), ('back', (0, 1, 0))],
-                 512, 'MATERIAL' if printing else 'TEXTURE')
-    files = [glb, 'model.stl', 'quality.json']
+                 512, 'TEXTURE' if textured else 'MATERIAL')
     if not printing:
-        shutil.copyfile(run / '.pipeline' / 'texture.png', output / 'texture.png')
+        if copies_texture:
+            shutil.copyfile(run / '.pipeline' / 'texture.png', output / 'texture.png')
+            files.append('texture.png')
+        if digital and material == 'original':
+            bpy.ops.file.pack_all()
         bpy.ops.wm.save_as_mainfile(filepath=str(output / 'model.blend'))
-        files.extend(('model.blend', 'texture.png'))
-    report_stages = ('references', 'refine', 'repair', 'review', 'prepare') if precision else (
-        'assembly', 'rigging', 'repair', 'texture')
+        files.append('model.blend')
+    if cloud_delivery:
+        report_stages = [name for name, _ in stage_spec(task)[2:-1]]
+    else:
+        report_stages = ('references', 'refine', 'repair', 'review', 'prepare') if precision else (
+            'assembly', 'rigging', 'repair', 'texture')
     reports = {stage: json.loads((run / '.pipeline' / (stage + '.json')).read_text(encoding='utf-8'))
                for stage in report_stages}
-    event(run, 'output', '正在回读输出的 GLB 和 STL。', .76)
-    readback = {name: verify_export(output, original, task, components, name) for name in ('model.stl', glb)}
+    event(run, 'output', '正在回读输出的 GLB。' if digital else '正在回读输出的 GLB 和 STL。', .76)
+    mesh_files = (glb,) if digital else ('model.stl', glb)
+    readback = {name: verify_export(output, original, task, components, name) for name in mesh_files}
     attempts = run / '.pipeline' / 'repair-attempts.json'
     if attempts.is_file():
         reports['repair_attempts'] = json.loads(attempts.read_text(encoding='utf-8'))
@@ -692,7 +863,7 @@ def export_asset(run, output, task):
         reports['geometry_source'] = json.loads(provenance.read_text(encoding='utf-8'))
     reports['delivery'] = {'passed': True, 'files': readback}
     save_json(output / 'quality.json', reports)
-    event(run, 'output', '最终 GLB 与 STL 已通过回读检查。', .96)
+    event(run, 'output', '最终 GLB 已通过回读检查。' if digital else '最终 GLB 与 STL 已通过回读检查。', .96)
     return {'files': files, 'quality_passed': True}
 
 
@@ -704,8 +875,17 @@ def main():
     step, directory, *args = sys.argv[sys.argv.index('--') + 1:]
     run = Path(directory)
     output = Path(os.environ['FABLE_OUTPUT_DIR'])
+    if step == 'quad_preview':
+        bpy.ops.wm.read_factory_settings(use_empty=True)
+        bpy.ops.import_scene.fbx(filepath=str(run / QUAD_FBX))
+        parts = mesh_parts()
+        if not any(face.loop_total == 4 for obj in parts for face in obj.data.polygons):
+            raise AssetError('Tripo 返回的 FBX 中没有四边面。', 'invalid_geometry_file')
+        bpy.ops.export_scene.gltf(filepath=str(output / GLB_NAME), export_format='GLB')
+        return
     task = json.loads((run / 'task.json').read_text(encoding='utf-8'))['request']
     precision = is_precision(task)
+    cloud_delivery = is_cloud_delivery(task)
     if step == 'evaluate':
         from fablespool.workers.precision_checks import assess, compare_refinement
         try:
@@ -725,19 +905,23 @@ def main():
     previous = {'rigging': 'assembly', 'repair': 'rigging', 'texture': 'repair', 'output': 'texture'}
     if precision:
         previous = {'repair': 'refine', 'review': 'repair', 'prepare': 'review', 'output': 'prepare'}
+    elif cloud_delivery:
+        stages = [name for name, _ in stage_spec(task)[2:]]
+        previous = dict(zip(stages[1:], stages))
     if step == 'repair' and not precision:
         source = run / ('raw.glb' if task['kind'] == 'figurine' else '.pipeline/cad/part.stl')
         if source.is_file() and not preview_path(run, 'geometry').is_file():
             snapshot(run, 'geometry', source_parts(run, task))
-        for older in ('assembly', 'rigging'):
+        for older in (('assembly',) if cloud_delivery else ('assembly', 'rigging')):
             checkpoint = run / '.pipeline' / (older + '.blend')
             if checkpoint.is_file() and not preview_path(run, older).is_file():
                 bpy.ops.wm.open_mainfile(filepath=str(checkpoint))
                 snapshot(run, older, mesh_parts())
     if step in previous:
         bpy.ops.wm.open_mainfile(filepath=str(run / '.pipeline' / (previous[step] + '.blend')))
-    steps = {'assembly': lambda: assembly(run, task), 'rigging': lambda: rigging(run, task),
-             'repair': lambda: repair(run, task), 'texture': lambda: texture(run, task, output),
+    quad_source = run / QUAD_FBX if cloud_delivery and not is_print_delivery(task) and task.get('cloud_model') == TRIPO_P2 else None
+    steps = {'assembly': lambda: assembly(run, task, quad_source), 'rigging': lambda: rigging(run, task),
+             'repair': lambda: repair(run, task, expanded='expanded' in args), 'texture': lambda: texture(run, task, output),
              'output': lambda: export_asset(run, output, task)}
     if precision:
         def show_candidate():
@@ -781,6 +965,8 @@ def main():
             snapshot(output if precision or step == 'repair' else run, step, mesh_parts())
         save_json(output / 'stage.json', record)
     except (AssetError, ValueError) as error:
+        if step == 'repair' and getattr(error, 'metrics', {}).get('repair_feedback'):
+            snapshot_model(run, step)
         save_json(output / 'error.json', {'message': str(error), 'code': getattr(error, 'code', 'asset_quality_failed'),
                                           'metrics': getattr(error, 'metrics', {})})
         raise

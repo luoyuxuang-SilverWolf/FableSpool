@@ -2,16 +2,12 @@ import json
 import os
 import tempfile
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread
 from unittest.mock import patch
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 from fablespool.cloud_settings import CloudSettings, protect
 from fablespool.jobs import JobStore
-from fablespool.server import handler_for
+from fablespool.workbench import Workbench
 from fablespool.workflow import MESHY_URL, TOKENHUB_URL, TRIPO_URL, Settings
 
 
@@ -67,83 +63,67 @@ class CloudSettingsTest(unittest.TestCase):
                 query.assert_called_once_with(TOKENHUB_URL + '/models', None,
                                               headers={'Authorization': 'Bearer ' + fake_key}, timeout=10)
 
-    def test_http_saves_snapshots_and_only_reveals_secrets_in_explicit_details(self):
+    def test_workbench_saves_snapshots_and_only_reveals_secrets_in_explicit_details(self):
         with tempfile.TemporaryDirectory() as temporary:
             store = JobStore(temporary)
             base = Settings({})
             cloud = CloudSettings(store.root, base)
-            with ThreadingHTTPServer(('127.0.0.1', 0), handler_for(store, base, cloud)) as server:
-                thread = Thread(target=server.serve_forever, daemon=True)
-                thread.start()
-                root = 'http://127.0.0.1:{}'.format(server.server_port)
+            workbench = Workbench(store, base, cloud)
 
-                def request(path, body=None, origin=None):
-                    data = json.dumps(body).encode() if body is not None else None
-                    headers = {'Content-Type': 'application/json'}
-                    if origin:
-                        headers['Origin'] = origin
-                    with urlopen(Request(root + path, data, headers), timeout=5) as response:
-                        self.assertEqual(response.headers['Cache-Control'], 'no-store')
-                        return json.load(response)
+            def request(path, body=None):
+                value, _ = workbench.request(path, body)
+                return value
 
-                def dashscope(values, path=''):
-                    return request('/api/cloud-settings' + path, {'provider': 'dashscope', 'values': values})
+            def dashscope(values, path=''):
+                return request('/api/cloud-settings' + path, {'provider': 'dashscope', 'values': values})
 
-                try:
-                    endpoint = '/api/cloud-settings'
-                    history = endpoint + '/history'
-                    fake_key = 'test-only-key-first-save'
-                    saved = dashscope({'ali_key': fake_key, 'ali_model': 'qwen-test'})
-                    self.assertIs(saved['providers']['dashscope']['ali_key'], True)
-                    self.assertNotIn(fake_key, json.dumps(request(endpoint)))
-                    self.assertEqual(request('/api/config')['cloud_api']['planning'], 'qwen-test')
-                    self.assertIsNone(base.ali_key)
+            endpoint = '/api/cloud-settings'
+            history = endpoint + '/history'
+            fake_key = 'test-only-key-first-save'
+            saved = dashscope({'ali_key': fake_key, 'ali_model': 'qwen-test'})
+            self.assertIs(saved['providers']['dashscope']['ali_key'], True)
+            self.assertNotIn(fake_key, json.dumps(request(endpoint)))
+            self.assertEqual(request('/api/config')['cloud_api']['planning'], 'qwen-test')
+            self.assertIsNone(base.ali_key)
 
-                    unchanged = dashscope({'ali_key': '', 'ali_model': 'qwen-edited'})
-                    self.assertIs(unchanged['providers']['dashscope']['ali_key'], True)
-                    new_key = 'test-only-key-after-rotation'
-                    dashscope({'ali_key': new_key})
-                    tencent = {'tencent_id': 'test-only-tencent-id', 'tencent_key': 'test-only-tencent-key',
-                               'tencent_region': 'ap-guangzhou', 'tencent_model': '3.0', 'face_count': 100000}
-                    request(endpoint, {'provider': 'tencent', 'values': tencent})
-                    records = request(history)
-                    self.assertEqual([entry['provider'] for entry in records], ['tencent', 'dashscope', 'dashscope', 'dashscope'])
-                    self.assertTrue(all(entry['saved_at'] and set(entry) == {'id', 'provider', 'saved_at'} for entry in records))
-                    self.assertNotIn('test-only-', json.dumps(records))
+            unchanged = dashscope({'ali_key': '', 'ali_model': 'qwen-edited'})
+            self.assertIs(unchanged['providers']['dashscope']['ali_key'], True)
+            new_key = 'test-only-key-after-rotation'
+            dashscope({'ali_key': new_key})
+            tencent = {'tencent_id': 'test-only-tencent-id', 'tencent_key': 'test-only-tencent-key',
+                       'tencent_region': 'ap-guangzhou', 'tencent_model': '3.0', 'face_count': 100000}
+            request(endpoint, {'provider': 'tencent', 'values': tencent})
+            records = request(history)
+            self.assertEqual([entry['provider'] for entry in records], ['tencent', 'dashscope', 'dashscope', 'dashscope'])
+            self.assertTrue(all(entry['saved_at'] and set(entry) == {'id', 'provider', 'saved_at'} for entry in records))
+            self.assertNotIn('test-only-', json.dumps(records))
 
-                    old = {'id': records[-1]['id']}
-                    for origin in (None, 'https://other.example'):
-                        with self.subTest(origin=origin), self.assertRaises(HTTPError) as error:
-                            request(history + '/detail', old, origin=origin)
-                        self.assertEqual(error.exception.code, 403)
-                    original = request(history + '/detail', old, origin=root)
-                    self.assertEqual(original['values'], {'ali_key': fake_key, 'ali_url': base.ali_url, 'ali_model': 'qwen-test'})
-                    latest_tencent = request(history + '/detail', {'id': records[0]['id']}, origin=root)
-                    self.assertEqual(latest_tencent['values'], tencent)
-                    kept_key = request(history + '/detail', {'id': records[2]['id']}, origin=root)
-                    self.assertEqual(kept_key['values']['ali_key'], fake_key)
+            old = {'id': records[-1]['id']}
+            original = request(history + '/detail', old)
+            self.assertEqual(original['values'], {'ali_key': fake_key, 'ali_url': base.ali_url, 'ali_model': 'qwen-test'})
+            latest_tencent = request(history + '/detail', {'id': records[0]['id']})
+            self.assertEqual(latest_tencent['values'], tencent)
+            kept_key = request(history + '/detail', {'id': records[2]['id']})
+            self.assertEqual(kept_key['values']['ali_key'], fake_key)
 
-                    if os.name == 'nt':
-                        encrypted = cloud.path.read_bytes()
-                        self.assertNotIn(fake_key.encode(), encrypted)
-                        self.assertNotIn(new_key.encode(), encrypted)
-                        self.assertNotIn(tencent['tencent_key'].encode(), encrypted)
-                        restored = CloudSettings(store.root, base)
-                        self.assertEqual(restored.effective().ali_key, new_key)
-                        self.assertEqual(restored.effective().ali_model, 'qwen-edited')
-                        self.assertEqual(restored.records(), records)
-                        self.assertEqual(restored.record_detail(old['id']), original)
+            if os.name == 'nt':
+                encrypted = cloud.path.read_bytes()
+                self.assertNotIn(fake_key.encode(), encrypted)
+                self.assertNotIn(new_key.encode(), encrypted)
+                self.assertNotIn(tencent['tencent_key'].encode(), encrypted)
+                restored = CloudSettings(store.root, base)
+                self.assertEqual(restored.effective().ali_key, new_key)
+                self.assertEqual(restored.effective().ali_model, 'qwen-edited')
+                self.assertEqual(restored.records(), records)
+                self.assertEqual(restored.record_detail(old['id']), original)
 
-                    with patch('fablespool.cloud_settings.json_api', return_value={'data': [{'id': 'qwen-edited'}]}) as query:
-                        probe = dashscope({'ali_key': 'test-only-candidate'}, '/test')
-                    self.assertEqual(probe['status'], 'connected')
-                    query.assert_called_once_with(base.ali_url + '/models',
-                                                headers={'Authorization': 'Bearer test-only-candidate'}, timeout=10)
-                    self.assertEqual(cloud.effective().ali_key, new_key)
-                    self.assertEqual(request(history), records)
-                finally:
-                    server.shutdown()
-                    thread.join(timeout=5)
+            with patch('fablespool.cloud_settings.json_api', return_value={'data': [{'id': 'qwen-edited'}]}) as query:
+                probe = dashscope({'ali_key': 'test-only-candidate'}, '/test')
+            self.assertEqual(probe['status'], 'connected')
+            query.assert_called_once_with(base.ali_url + '/models',
+                                        headers={'Authorization': 'Bearer test-only-candidate'}, timeout=10)
+            self.assertEqual(cloud.effective().ali_key, new_key)
+            self.assertEqual(request(history), records)
 
     @unittest.skipUnless(os.name == 'nt', 'The stored configuration uses Windows DPAPI')
     def test_existing_encrypted_configuration_appears_in_history_without_inventing_save_times(self):

@@ -1,12 +1,17 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod updates;
+
 use serde_json::{json, Value};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Write},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{mpsc, Mutex, TryLockError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Mutex, TryLockError,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -95,8 +100,13 @@ impl Engine {
                         return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
                     }
                     let reply: Value = serde_json::from_str(&line)?;
-                    if reply.get("request_id").is_some() && reply["request_id"] != message["request_id"] {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "wrong engine reply"));
+                    if reply.get("request_id").is_some()
+                        && reply["request_id"] != message["request_id"]
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "wrong engine reply",
+                        ));
                     }
                     Ok(reply)
                 })();
@@ -117,12 +127,19 @@ impl Engine {
     fn call(&mut self, op: &str, args: Value) -> io::Result<Value> {
         self.request_id += 1;
         let (send, receive) = mpsc::channel();
-        self.requests.as_ref().expect("open engine request channel")
-            .send((json!({ "op": op, "args": args, "request_id": self.request_id }), send))
+        self.requests
+            .as_ref()
+            .expect("open engine request channel")
+            .send((
+                json!({ "op": op, "args": args, "request_id": self.request_id }),
+                send,
+            ))
             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))?;
         match receive.recv_timeout(Duration::from_secs(20)) {
             Ok(reply) => reply,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(io::Error::from(io::ErrorKind::BrokenPipe))
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let _ = self.process.kill();
                 Err(io::Error::from(io::ErrorKind::TimedOut))
@@ -148,13 +165,22 @@ impl Drop for Engine {
 }
 
 #[derive(Default)]
-struct Session(Mutex<Option<Engine>>);
+struct Session(Mutex<Option<Engine>>, AtomicBool);
 
 fn ipc_error(code: &str, message: &str) -> Value {
-    json!({"code": code, "message": message, "error": message})
+    json!({"code": code, "message": message, "error": message, "retriable": code == "engine_busy"})
 }
 
-fn call_structured(app: &AppHandle, op: &str, args: Value) -> Result<Value, Value> {
+fn call(app: &AppHandle, op: &str, args: Value) -> Result<Value, Value> {
+    call_engine(app, op, args, false)
+}
+
+fn call_engine(
+    app: &AppHandle,
+    op: &str,
+    args: Value,
+    preparing_update: bool,
+) -> Result<Value, Value> {
     let state = app.state::<Session>();
     let queued_at = Instant::now();
     let mut session = loop {
@@ -164,67 +190,104 @@ fn call_structured(app: &AppHandle, op: &str, args: Value) -> Result<Value, Valu
                 thread::sleep(Duration::from_millis(20));
             }
             Err(TryLockError::WouldBlock) => {
-                return Err(ipc_error("engine_busy", "生产引擎正在响应其他请求。此次请求尚未发送，请稍后重试。"));
+                return Err(ipc_error(
+                    "engine_busy",
+                    "生产引擎正在响应其他请求。此次请求尚未发送，请稍后重试。",
+                ));
             }
             Err(TryLockError::Poisoned(_)) => {
                 return Err(ipc_error("engine_unavailable", "生产引擎会话不可用。"));
             }
         }
     };
+    if state.1.load(Ordering::Acquire) && !preparing_update {
+        return Err(ipc_error(
+            "update_installing",
+            "正在安装更新，请等待 FableSpool 重新打开。",
+        ));
+    }
     if session.is_none() {
-        *session = Some(Engine::start(app).map_err(|error| ipc_error("engine_unavailable", &error))?);
+        *session =
+            Some(Engine::start(app).map_err(|error| ipc_error("engine_unavailable", &error))?);
     }
     let reply = match session.as_mut().expect("initialized engine").call(op, args) {
         Ok(reply) => reply,
         Err(error) => {
             *session = None;
-            let code = if error.kind() == io::ErrorKind::TimedOut { "engine_timeout" } else { "engine_disconnected" };
+            let code = if error.kind() == io::ErrorKind::TimedOut {
+                "engine_timeout"
+            } else {
+                "engine_disconnected"
+            };
             return Err(ipc_error(code, "生产引擎响应中断，操作结果可能未能确认。"));
         }
     };
     if let Some(error) = reply["error"].as_str() {
-        return Err(reply.get("error_info").cloned().unwrap_or_else(|| ipc_error("invalid_request", error)));
+        return Err(reply
+            .get("error_info")
+            .cloned()
+            .unwrap_or_else(|| ipc_error("invalid_request", error)));
     }
     Ok(reply["result"].clone())
 }
 
-fn call(app: &AppHandle, op: &str, args: Value) -> Result<Value, String> {
-    call_structured(app, op, args).map_err(|error| {
-        error["message"].as_str().unwrap_or("生产引擎操作失败。").to_owned()
-    })
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, Value> + Send + 'static,
+) -> Result<T, Value> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|error| ipc_error("engine_unavailable", &error.to_string()))?
 }
 
 fn start_operation(app: &AppHandle, operation: &str, arguments: Value) -> Result<Value, Value> {
-    call_structured(app, "operation_start", json!({ "operation": operation, "arguments": arguments }))
+    call(
+        app,
+        "operation_start",
+        json!({ "operation": operation, "arguments": arguments }),
+    )
 }
 
-#[tauri::command]
-async fn engine_operation_status(app: AppHandle, id: String) -> Result<Value, Value> {
-    tauri::async_runtime::spawn_blocking(move || {
-        call_structured(&app, "operation_status", json!({ "identifier": id }))
-    })
-    .await
-    .map_err(|error| ipc_error("engine_unavailable", &error.to_string()))?
-}
-
-fn allow_preview(app: &AppHandle, job: &Value) -> Result<(), String> {
+fn allow_assets(
+    app: &AppHandle,
+    paths: impl Iterator<Item = impl AsRef<std::path::Path>>,
+) -> Result<(), Value> {
     let scope = app.asset_protocol_scope();
-    for name in ["model_path", "poster_path"] {
-        if let Some(path) = job[name].as_str() {
-            scope
-                .allow_file(PathBuf::from(path))
-                .map_err(|e| e.to_string())?;
-        }
+    for path in paths {
+        scope
+            .allow_file(path)
+            .map_err(|error| ipc_error("asset_access_failed", &error.to_string()))?;
     }
     Ok(())
 }
 
 #[tauri::command]
-async fn engine_status(app: AppHandle) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn engine_operation_status(app: AppHandle, id: String) -> Result<Value, Value> {
+    run_blocking(move || {
+        let reply = call(&app, "operation_status", json!({ "identifier": id }))?;
+        if let Some(assets) = reply["value"]["assets"].as_object() {
+            allow_assets(&app, assets.values().filter_map(Value::as_str))?;
+        }
+        Ok(reply)
+    })
+    .await
+}
+
+fn allow_preview(app: &AppHandle, job: &Value) -> Result<(), Value> {
+    let paths = ["model_path", "poster_path"]
+        .into_iter()
+        .filter_map(|name| job[name].as_str());
+    allow_assets(app, paths)
+}
+
+#[tauri::command]
+async fn engine_status(app: AppHandle) -> Result<Value, Value> {
+    run_blocking(move || {
         let status = call(&app, "status", json!({}))?;
         if status["protocol"] != 1 {
-            return Err("桌面端与生产引擎的接口版本不匹配。".into());
+            return Err(ipc_error(
+                "engine_protocol_mismatch",
+                "桌面端与生产引擎的接口版本不匹配。",
+            ));
         }
         if let Some(imports) = status["imports"].as_array() {
             for job in imports {
@@ -234,12 +297,11 @@ async fn engine_status(app: AppHandle) -> Result<Value, String> {
         Ok(status)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn choose_source(app: AppHandle) -> Result<Option<Value>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn choose_source(app: AppHandle) -> Result<Option<Value>, Value> {
+    run_blocking(move || {
         let Some(directory) = app
             .dialog()
             .file()
@@ -248,22 +310,22 @@ async fn choose_source(app: AppHandle) -> Result<Option<Value>, String> {
         else {
             return Ok(None);
         };
-        let directory = directory.into_path().map_err(|e| e.to_string())?;
-        call(&app, "select_source", json!({ "directory": directory })).map(Some)
+        let directory = directory
+            .into_path()
+            .map_err(|error| ipc_error("invalid_request", &error.to_string()))?;
+        start_operation(&app, "select_source", json!({ "directory": directory })).map(Some)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn import_job(app: AppHandle, id: String) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn import_job(app: AppHandle, id: String) -> Result<Value, Value> {
+    run_blocking(move || {
         let job = call(&app, "import_job", json!({ "identifier": id }))?;
         allow_preview(&app, &job)?;
         Ok(job)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -272,49 +334,54 @@ async fn workbench_request(
     path: String,
     body: Option<Value>,
 ) -> Result<Value, Value> {
-    tauri::async_runtime::spawn_blocking(move || {
+    run_blocking(move || {
         let route = path.split('?').next().unwrap_or(&path);
-        let background = matches!(route, "/api/diagnostics" | "/api/cloud-settings/test")
-            || route == "/api/repair/from-job"
+        let background = matches!(
+            route,
+            "/api/diagnostics" | "/api/diagnostics/repair" | "/api/cloud-settings/test"
+        ) || route == "/api/repair/from-job"
             || (route.starts_with("/api/repair/")
-                && ["/analyze", "/apply", "/adopt", "/rollback"].iter().any(|&action| route.ends_with(action)))
-            || (route.starts_with("/api/local-models/") && (route.ends_with("/probe") || route.ends_with("/smoke")));
+                && ["/analyze", "/apply", "/adopt", "/rollback"]
+                    .iter()
+                    .any(|&action| route.ends_with(action)))
+            || (route.starts_with("/api/local-models/")
+                && (route.ends_with("/probe") || route.ends_with("/smoke")));
         let arguments = json!({ "path": path, "body": body });
         if background {
             return start_operation(&app, "workbench", arguments);
         }
-        let reply = call_structured(&app, "workbench", arguments)?;
+        let reply = call(&app, "workbench", arguments)?;
         if let Some(assets) = reply["assets"].as_object() {
-            let scope = app.asset_protocol_scope();
-            for file in assets.values().filter_map(Value::as_str) {
-                scope
-                    .allow_file(PathBuf::from(file))
-                    .map_err(|error| ipc_error("asset_access_failed", &error.to_string()))?;
-            }
+            allow_assets(&app, assets.values().filter_map(Value::as_str))?;
         }
         Ok(reply)
     })
     .await
-    .map_err(|error| ipc_error("engine_unavailable", &error.to_string()))?
 }
 
 #[tauri::command]
 async fn choose_repair_model(app: AppHandle) -> Result<Option<Value>, Value> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let Some(file) = app.dialog().file().set_title("导入打印修复模型")
-            .add_filter("3D 模型", &["stl", "obj", "glb", "3mf"]).blocking_pick_file() else {
+    run_blocking(move || {
+        let Some(file) = app
+            .dialog()
+            .file()
+            .set_title("导入打印修复模型")
+            .add_filter("3D 模型", &["stl", "obj", "glb", "3mf"])
+            .blocking_pick_file()
+        else {
             return Ok(None);
         };
-        let source = file.into_path().map_err(|error| ipc_error("repair_import_failed", &error.to_string()))?;
+        let source = file
+            .into_path()
+            .map_err(|error| ipc_error("repair_import_failed", &error.to_string()))?;
         start_operation(&app, "repair_import", json!({ "source": source })).map(Some)
     })
     .await
-    .map_err(|error| ipc_error("engine_unavailable", &error.to_string()))?
 }
 
 #[tauri::command]
-async fn choose_tools(app: AppHandle) -> Result<Option<Value>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn choose_tools(app: AppHandle) -> Result<Option<Value>, Value> {
+    run_blocking(move || {
         let Some(folder) = app
             .dialog()
             .file()
@@ -323,16 +390,17 @@ async fn choose_tools(app: AppHandle) -> Result<Option<Value>, String> {
         else {
             return Ok(None);
         };
-        let directory = folder.into_path().map_err(|e| e.to_string())?;
+        let directory = folder
+            .into_path()
+            .map_err(|error| ipc_error("invalid_request", &error.to_string()))?;
         call(&app, "select_tools", json!({ "directory": directory })).map(Some)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn migration_source(app: AppHandle) -> Result<Option<Value>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn migration_source(app: AppHandle) -> Result<Option<Value>, Value> {
+    run_blocking(move || {
         let Some(folder) = app
             .dialog()
             .file()
@@ -341,11 +409,12 @@ async fn migration_source(app: AppHandle) -> Result<Option<Value>, String> {
         else {
             return Ok(None);
         };
-        let directory = folder.into_path().map_err(|e| e.to_string())?;
-        call(&app, "migration_scan", json!({ "directory": directory })).map(Some)
+        let directory = folder
+            .into_path()
+            .map_err(|error| ipc_error("invalid_request", &error.to_string()))?;
+        start_operation(&app, "migration_scan", json!({ "directory": directory })).map(Some)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -353,29 +422,29 @@ async fn migration_action(
     app: AppHandle,
     action: String,
     args: Option<Value>,
-) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+) -> Result<Value, Value> {
+    run_blocking(move || {
         let operation = match action.as_str() {
             "status" => "migration_status",
             "start" => "migration_start",
             "resume" => "migration_resume",
             "rollback" => "migration_rollback",
             "discard" => "migration_discard",
-            _ => return Err("迁移操作无效。".into()),
+            _ => return Err(ipc_error("invalid_request", "迁移操作无效。")),
         };
-        call(&app, operation, args.unwrap_or_else(|| json!({})))
+        let arguments = args.unwrap_or_else(|| json!({}));
+        if action == "status" {
+            call(&app, operation, arguments)
+        } else {
+            start_operation(&app, operation, arguments)
+        }
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-async fn open_provider(app: AppHandle, url: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        call(&app, "open_provider", json!({ "url": url })).map(|_| ())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+async fn open_provider(app: AppHandle, url: String) -> Result<(), Value> {
+    run_blocking(move || call(&app, "open_provider", json!({ "url": url })).map(|_| ())).await
 }
 
 fn suggested_filename(filename: &str) -> String {
@@ -402,10 +471,14 @@ fn pick_export_destination(
     app: &AppHandle,
     filename: &str,
     bundle: bool,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<PathBuf>, Value> {
     let location = call(app, "export_location", json!({}))?;
-    let directory = location["path"].as_str().ok_or("无法读取模型保存目录。")?;
-    let suffix = filename.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase());
+    let directory = location["path"]
+        .as_str()
+        .ok_or_else(|| ipc_error("export_location_failed", "无法读取模型保存目录。"))?;
+    let suffix = filename
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
     let format = match (bundle, suffix.as_deref()) {
         (true, _) => Some(("ZIP 压缩包", "zip")),
         (_, Some("stl")) => Some(("STL 模型", "stl")),
@@ -413,8 +486,14 @@ fn pick_export_destination(
         _ => None,
     };
     let basename = if let (Some(suffix), Some((_, extension))) = (suffix.as_deref(), format) {
-        if suffix == extension { &filename[..filename.len() - suffix.len() - 1] } else { filename }
-    } else { filename };
+        if suffix == extension {
+            &filename[..filename.len() - suffix.len() - 1]
+        } else {
+            filename
+        }
+    } else {
+        filename
+    };
     let suggested = suggested_filename(basename);
     let picker = app
         .dialog()
@@ -422,14 +501,17 @@ fn pick_export_destination(
         .set_title("另存模型资产")
         .set_directory(directory);
     let picker = match format {
-        Some((label, extension)) => picker.add_filter(label, &[extension])
+        Some((label, extension)) => picker
+            .add_filter(label, &[extension])
             .set_file_name(format!("{suggested}.{extension}")),
         None => picker.set_file_name(suggested),
     };
     let Some(file) = picker.blocking_save_file() else {
         return Ok(None);
     };
-    let mut destination = file.into_path().map_err(|e| e.to_string())?;
+    let mut destination = file
+        .into_path()
+        .map_err(|error| ipc_error("export_location_failed", &error.to_string()))?;
     if let (None, Some((_, extension))) = (destination.extension(), format) {
         destination.set_extension(extension);
     }
@@ -437,21 +519,20 @@ fn pick_export_destination(
 }
 
 #[tauri::command]
-async fn export_location(app: AppHandle) -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(move || call(&app, "export_location", json!({})))
-        .await
-        .map_err(|e| e.to_string())?
+async fn export_location(app: AppHandle) -> Result<Value, Value> {
+    run_blocking(move || call(&app, "export_location", json!({}))).await
 }
 
 #[tauri::command]
-async fn open_export_location(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn open_export_location(app: AppHandle) -> Result<(), Value> {
+    run_blocking(move || {
         let location = call(&app, "export_location", json!({}))?;
-        let folder = location["path"].as_str().ok_or("无法读取模型保存目录。")?;
-        open_folder(folder)
+        let folder = location["path"]
+            .as_str()
+            .ok_or_else(|| ipc_error("export_location_failed", "无法读取模型保存目录。"))?;
+        open_folder(folder).map_err(|error| ipc_error("export_location_failed", &error))
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[cfg(windows)]
@@ -459,9 +540,13 @@ fn open_folder(folder: &str) -> Result<(), String> {
     use windows::{
         core::{w, PCWSTR},
         Win32::{
-            System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
+            System::Com::{
+                CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+            },
             UI::{
-                Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC},
+                Shell::{
+                    ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+                },
                 WindowsAndMessaging::SW_SHOWNORMAL,
             },
         },
@@ -479,12 +564,22 @@ fn open_folder(folder: &str) -> Result<(), String> {
     let open = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
             .ok()
-            .map_err(|error| format!("无法初始化 Windows 文件夹接口（{}）。\n{folder}", error.code()))?;
+            .map_err(|error| {
+                format!(
+                    "无法初始化 Windows 文件夹接口（{}）。\n{folder}",
+                    error.code()
+                )
+            })?;
         let result = ShellExecuteExW(&mut launch);
         CoUninitialize();
         result
     };
-    open.map_err(|error| format!("Windows 无法打开模型保存位置（{}）。可复制路径到资源管理器地址栏。\n{folder}", error.code()))
+    open.map_err(|error| {
+        format!(
+            "Windows 无法打开模型保存位置（{}）。可复制路径到资源管理器地址栏。\n{folder}",
+            error.code()
+        )
+    })
 }
 
 #[cfg(not(windows))]
@@ -493,8 +588,8 @@ fn open_folder(_: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn configure_export_location(app: AppHandle, reset: bool) -> Result<Option<Value>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+async fn configure_export_location(app: AppHandle, reset: bool) -> Result<Option<Value>, Value> {
+    run_blocking(move || {
         if reset {
             return call(&app, "configure_export_location", json!({})).map(Some);
         }
@@ -507,11 +602,17 @@ async fn configure_export_location(app: AppHandle, reset: bool) -> Result<Option
         let Some(folder) = picker.blocking_pick_folder() else {
             return Ok(None);
         };
-        let folder = folder.into_path().map_err(|e| e.to_string())?;
-        call(&app, "configure_export_location", json!({ "folder": folder })).map(Some)
+        let folder = folder
+            .into_path()
+            .map_err(|error| ipc_error("export_location_failed", &error.to_string()))?;
+        call(
+            &app,
+            "configure_export_location",
+            json!({ "folder": folder }),
+        )
+        .map(Some)
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -520,29 +621,36 @@ async fn save_asset(
     path: String,
     filename: String,
 ) -> Result<Option<Value>, Value> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let bundle = path.ends_with("/bundle") || path.ends_with("/backup") || path.ends_with("/parts.zip");
-        let Some(destination) = pick_export_destination(&app, &filename, bundle)
-            .map_err(|error| ipc_error("export_location_failed", &error))? else {
+    run_blocking(move || {
+        let bundle =
+            path.ends_with("/bundle") || path.ends_with("/backup") || path.ends_with("/parts.zip");
+        let Some(destination) = pick_export_destination(&app, &filename, bundle)? else {
             return Ok(None);
         };
-        start_operation(&app, "save_asset", json!({ "path": path, "destination": destination })).map(Some)
+        start_operation(
+            &app,
+            "save_asset",
+            json!({ "path": path, "destination": destination }),
+        )
+        .map(Some)
     })
     .await
-    .map_err(|error| ipc_error("engine_unavailable", &error.to_string()))?
 }
 
 #[tauri::command]
 async fn export_zip(app: AppHandle, id: String, filename: String) -> Result<Option<Value>, Value> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let Some(destination) = pick_export_destination(&app, &filename, true)
-            .map_err(|error| ipc_error("export_location_failed", &error))? else {
+    run_blocking(move || {
+        let Some(destination) = pick_export_destination(&app, &filename, true)? else {
             return Ok(None);
         };
-        start_operation(&app, "save_bundle", json!({ "identifier": id, "destination": destination })).map(Some)
+        start_operation(
+            &app,
+            "save_bundle",
+            json!({ "identifier": id, "destination": destination }),
+        )
+        .map(Some)
     })
     .await
-    .map_err(|error| ipc_error("engine_unavailable", &error.to_string()))?
 }
 
 fn main() {
@@ -555,7 +663,9 @@ fn main() {
         let temp = path.join("temp");
         if !path.is_absolute() || fs::create_dir_all(&temp).is_err() {
             #[cfg(windows)]
-            show_startup_error("无法打开开发工作区。请通过 Start FableSpool.cmd 启动，或检查指定目录。");
+            show_startup_error(
+                "无法打开开发工作区。请通过 Start FableSpool.cmd 启动，或检查指定目录。",
+            );
             return;
         }
         std::env::set_var("TMP", &temp);
@@ -570,26 +680,43 @@ fn main() {
             }
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Session::default())
+        .manage(updates::State::default())
         .setup(move |app| {
             #[cfg(not(debug_assertions))]
             let workspace = {
                 let path = app.path().app_local_data_dir()?;
                 fs::create_dir_all(path.join("temp")).map_err(|error| {
-                    io::Error::new(error.kind(), format!("无法打开数据目录 {}（{error}）", path.display()))
+                    io::Error::new(
+                        error.kind(),
+                        format!("无法打开数据目录 {}（{error}）", path.display()),
+                    )
                 })?;
                 path
             };
             let webview_data = workspace.join("webview");
             app.manage(Workspace(workspace));
-            let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0]).and_then(|builder| {
-                builder.data_directory(webview_data).on_navigation(|url| {
-                    matches!(
-                        (url.scheme(), url.host_str()),
-                        ("http" | "https", Some("tauri.localhost")) | ("tauri", Some("localhost"))
-                    )
-                }).build()
-            });
+            let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])
+                .and_then(|builder| {
+                    builder
+                        .data_directory(webview_data)
+                        .on_navigation(|url| {
+                            #[cfg(debug_assertions)]
+                            if matches!(
+                                (url.scheme(), url.host_str()),
+                                ("http", Some("localhost" | "127.0.0.1"))
+                            ) {
+                                return true;
+                            }
+                            matches!(
+                                (url.scheme(), url.host_str()),
+                                ("http" | "https", Some("tauri.localhost"))
+                                    | ("tauri", Some("localhost"))
+                            )
+                        })
+                        .build()
+                });
             if let Err(error) = window {
                 let message = format!("FableSpool 无法初始化窗口。\n{error}");
                 eprintln!("{message}");
@@ -614,7 +741,10 @@ fn main() {
             export_location,
             open_export_location,
             configure_export_location,
-            open_provider
+            open_provider,
+            updates::check_update,
+            updates::install_update,
+            updates::update_progress
         ])
         .build(tauri::generate_context!());
     let app = match app {

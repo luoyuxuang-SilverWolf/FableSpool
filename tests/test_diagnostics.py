@@ -37,11 +37,13 @@ class EnvironmentTest(unittest.TestCase):
             def reply(url, **_):
                 if url.endswith('/api/tags'):
                     return {'models': [{'name': 'qwen2.5:3b'}]}
+                if url.endswith('/object_info/ImageOnlyCheckpointLoader'):
+                    return {'ImageOnlyCheckpointLoader': {'input': {'required': {'ckpt_name': [[HUNYUAN_CHECKPOINT]]}}}}
                 return {'system': {}}
 
             with patch('fablespool.diagnostics.json_api', side_effect=reply):
                 results = diagnose(settings, 'local', 'figurine')['checks']
-            self.assertEqual([item['status'] for item in results], ['ready'] * 5)
+            self.assertEqual([item['status'] for item in results], ['ready'] * 6)
 
     def test_builtin_workflow_reports_missing_checkpoint_separately(self):
         settings = Settings({'FABLE_BLENDER': sys.executable})

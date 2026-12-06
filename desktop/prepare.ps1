@@ -1,81 +1,81 @@
+param(
+    [switch]$ReuseGeometry
+)
+
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
-$python = Get-Command python -ErrorAction Stop
+$npm = Get-Command npm.cmd -ErrorAction Stop
 $target = Join-Path $PSScriptRoot 'src-tauri/engine-payload'
 $work = Join-Path $PSScriptRoot '.build'
+$python = $env:FABLE_GEOMETRY_BUILD_PYTHON
+if (!$python) {
+    $python = Join-Path $work 'build-python/Scripts/python.exe'
+}
+if (!(Test-Path -LiteralPath $python -PathType Leaf)) {
+    throw 'Run desktop/bootstrap-build.ps1 using a Windows x64 Python 3.13 installation.'
+}
 $env:PYINSTALLER_CONFIG_DIR = Join-Path $work 'pyinstaller-cache'
-$ui = Join-Path $work 'ui'
-$importPage = Join-Path $ui 'history-import'
+$frontend = Join-Path $PSScriptRoot 'frontend'
 $workerFiles = Join-Path $work 'worker-files'
 $workers = Join-Path $workerFiles 'workers'
-New-Item -ItemType Directory -Path $work, $target, $ui, $importPage, $workers -Force | Out-Null
-Copy-Item -Path (Join-Path $project 'fablespool/web/*') -Destination $ui -Recurse -Force
-foreach ($file in @('app.js', 'style.css')) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "ui/$file") -Destination $importPage -Force
-}
-foreach ($file in @('workbench-bridge.js', 'migration.js', 'workbench-desktop.js', 'workbench-desktop.css', 'repair-workbench.js', 'repair-workbench.css', 'window-chrome.js', 'window-chrome.css', 'desktop-settings.js', 'desktop-settings.css', 'desktop-preferences.js', 'app-mark.png')) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "ui/$file") -Destination $ui -Force
+$buildTmp = Join-Path $work 'tmp'
+New-Item -ItemType Directory -Path $work, $target, $workers, $buildTmp -Force | Out-Null
+$env:TEMP = $buildTmp
+$env:TMP = $buildTmp
+
+# 1. Build modern React/Vite desktop frontend
+Push-Location $frontend
+try {
+    if (!(Test-Path -LiteralPath (Join-Path $frontend 'node_modules') -PathType Container)) {
+        & $npm.Source ci
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    & $npm.Source run build
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
 }
 
-function Get-SharedRegion($html, $name) {
-    $pattern = '(?s)<!-- shared:' + $name + ' -->(.*?)<!-- /shared:' + $name + ' -->'
-    $regions = [regex]::Matches($html, $pattern)
-    if ($regions.Count -ne 1) { throw "Expected one HTML region named $name" }
-    return $regions[0].Groups[1].Value.Trim()
-}
-
-$webHome = [IO.File]::ReadAllText((Join-Path $ui 'index.html'))
-$webPrinting = [IO.File]::ReadAllText((Join-Path $ui 'extensions.html'))
-$shell = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ui/workbench.html'))
-$importShell = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ui/index.html'))
-$importShell = $importShell.Replace('{{window}}', (Get-SharedRegion $shell 'window'))
-[IO.File]::WriteAllText((Join-Path $importPage 'index.html'), $importShell)
-$create = Get-SharedRegion $webHome 'create'
-$create = [regex]::Replace($create, '(?s)<!-- shared:references -->.*?<!-- /shared:references -->', '')
-$shell = $shell.Replace('{{create}}', $create).Replace('{{printing}}', (Get-SharedRegion $webPrinting 'printing'))
-$settingsShell = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ui/settings.html'))
-foreach ($region in @('providers', 'localmodels', 'settingshistory')) {
-    $settingsShell = $settingsShell.Replace("{{$region}}", (Get-SharedRegion $webHome $region))
-}
-$shell = $shell.Replace('{{settings}}', $settingsShell)
-foreach ($region in @('workflow', 'environment')) {
-    $shell = $shell.Replace("{{$region}}", (Get-SharedRegion $webHome $region))
-}
-if ($shell -match '\{\{[a-z]+\}\}') { throw 'The desktop workbench contains an unresolved HTML region.' }
-[IO.File]::WriteAllText((Join-Path $ui 'index.html'), $shell)
-
-# Keep these scripts away from the frozen engine's Python DLLs and extensions.
-foreach ($file in @('__init__.py', 'api_errors.py', 'artifacts.py', 'jobs.py', 'progress.py', 'recipes.py', 'model_catalog.py', 'part_assets.py')) {
+# 2. Keep worker scripts away from the frozen engine's Python DLLs and extensions.
+foreach ($file in @('__init__.py', 'api_errors.py', 'artifacts.py', 'cloud_models.py', 'cloud_run.py', 'jobs.py', 'progress.py', 'queue_runner.py', 'recipes.py', 'model_catalog.py', 'part_assets.py')) {
     Copy-Item -LiteralPath (Join-Path $project "fablespool/$file") -Destination $workerFiles -Force
 }
-foreach ($file in @('asset.py', 'blender.py', 'dimension.FCMacro', 'triposr.py', 'triposg.py', 'quality.py', 'print_repair.py', 'precision_checks.py', 'hunyuan.py')) {
+foreach ($file in @('asset.py', 'blender.py', 'dimension.FCMacro', 'triposr.py', 'triposg.py', 'quality.py', 'mesh_repair.py', 'print_repair.py', 'precision_checks.py', 'hunyuan.py')) {
     Copy-Item -LiteralPath (Join-Path $project "fablespool/workers/$file") -Destination $workers -Force
 }
 $comfyNodes = Join-Path $workers 'comfy_nodes/FableSpoolGeometry'
 New-Item -ItemType Directory -Path $comfyNodes -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $project 'fablespool/workers/comfy_nodes/FableSpoolGeometry/__init__.py') -Destination $comfyNodes -Force
 
-$geometryBuildPython = $env:FABLE_GEOMETRY_BUILD_PYTHON
-if (!$geometryBuildPython) {
-    $geometryBuildPython = Join-Path $project 'data/tools/TripoSR/.venv/Scripts/python.exe'
-}
+# 3. Stage CPU geometry runtime and freeze Python engine via PyInstaller
 $geometryEmbedded = $env:FABLE_GEOMETRY_EMBEDDED
 if (!$geometryEmbedded) {
-    $geometryEmbedded = Join-Path $project 'data/tools/ComfyUI_windows_portable/python_embeded'
-}
-if (!(Test-Path -LiteralPath $geometryBuildPython) -or !(Test-Path -LiteralPath $geometryEmbedded)) {
-    throw 'Configure FABLE_GEOMETRY_BUILD_PYTHON and FABLE_GEOMETRY_EMBEDDED. See desktop/README.md.'
+    $geometryEmbedded = Join-Path $work 'python-3.13.14-embed-amd64'
 }
 $geometryRuntime = Join-Path $work ('geometry-runtime-' + [Guid]::NewGuid().ToString('N'))
-& $geometryBuildPython -I (Join-Path $PSScriptRoot 'prepare-geometry.py') $geometryEmbedded $geometryRuntime (Join-Path $workers 'hunyuan.py')
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$existingGeometry = Join-Path $target 'fablespool-engine/geometry-runtime'
+if ($ReuseGeometry -and (Test-Path -LiteralPath (Join-Path $existingGeometry 'python.exe') -PathType Leaf)) {
+    Copy-Item -LiteralPath $existingGeometry -Destination $geometryRuntime -Recurse -Force
+} else {
+    & $python -I (Join-Path $PSScriptRoot 'prepare-geometry.py') $geometryEmbedded $geometryRuntime (Join-Path $workers 'hunyuan.py')
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 $engineArgs = @('--paths', $project, '--add-data', "$workerFiles;worker-runtime/fablespool",
                 '--add-data', "$geometryRuntime;geometry-runtime")
-$sdk = Join-Path $project 'data/tools/cloud-sdk'
-if (Test-Path -LiteralPath (Join-Path $sdk 'tencentcloud/ai3d')) { $engineArgs += @('--paths', $sdk) }
 try {
-    & $python.Source -m PyInstaller --noconfirm --onedir --name fablespool-engine @engineArgs --distpath $target --workpath $work --specpath $work (Join-Path $PSScriptRoot 'engine_entry.py')
+    & $python -m PyInstaller --noconfirm --onedir --name fablespool-engine @engineArgs --distpath $target --workpath $work --specpath $work (Join-Path $PSScriptRoot 'engine_entry.py')
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $notices = Join-Path $target 'fablespool-engine/licenses'
+    New-Item -ItemType Directory -Path $notices -Force | Out-Null
+    foreach ($file in @('LICENSE', 'THIRD_PARTY_NOTICES.md')) {
+        Copy-Item -LiteralPath (Join-Path $project $file) -Destination $notices -Force
+    }
+    foreach ($dependency in @('@tanstack/react-query', '@tanstack/query-core', 'clsx', 'fflate', 'lucide-react',
+                               'react', 'react-dom', 'scheduler', 'three', 'zustand')) {
+        $source = Join-Path $frontend "node_modules/$dependency"
+        Get-ChildItem -LiteralPath $source -File | Where-Object { $_.Name -match '^(LICENSE|COPYING)(\.|$)' } |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $notices (($dependency -replace '[^a-zA-Z0-9-]', '_') + '-' + $_.Name)) -Force }
+    }
 } finally {
     $buildRoot = (Resolve-Path -LiteralPath $work).Path.TrimEnd('\') + '\'
     $runtimeRoot = (Resolve-Path -LiteralPath $geometryRuntime).Path

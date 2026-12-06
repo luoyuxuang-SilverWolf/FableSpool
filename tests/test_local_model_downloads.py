@@ -120,6 +120,23 @@ class LocalModelDownloadTest(unittest.TestCase):
         self.assertFalse(self.target.exists())
         self.assertFalse(self.part.exists())
 
+    def test_repair_keeps_corrupt_file_until_a_verified_replacement_is_ready(self):
+        corrupt = b'x' * len(self.payload)
+        self.target.write_bytes(corrupt)
+
+        def serve(request, timeout):
+            self.assertEqual(self.target.read_bytes(), corrupt)
+            return RangeResponse(self.payload, *self.range_request(request))
+
+        with patch('fablespool.local_models.build_opener') as opener:
+            opener.return_value.open.side_effect = serve
+            self.action('repair', source='hub')
+            self.idle()
+        self.assertEqual(self.status()['state'], 'ready')
+        self.assertEqual(self.target.read_bytes(), self.payload)
+        recovered, = self.folder.glob(self.asset.name + '.invalid-*')
+        self.assertEqual(recovered.read_bytes(), corrupt)
+
     def test_delete_is_guarded_by_confirmation_and_queued_tasks(self):
         self.target.write_bytes(self.payload)
         unrelated = self.folder / 'another-model.ckpt'

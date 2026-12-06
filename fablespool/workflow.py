@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import os
 import re
@@ -9,6 +10,7 @@ import sys
 import time
 import uuid
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,14 +19,21 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, getproxies, proxy_bypass
 
-from .artifacts import (CLOUD_VIEWS_FILE, GLB_NAME, committed_outputs, complete_glb, file_digest, file_size, publish_outputs, valid_glb,
+from .artifacts import (CLOUD_VIEWS_FILE, GLB_NAME, QUAD_FBX, committed_outputs, complete_glb, file_digest, file_size, publish_outputs, valid_glb,
                         validate_snapshot, write_json)
-from .jobs import (CLOUD_MODELS, FILE_MODEL_FIELDS, LOCAL_CUSTOM, LOCAL_STANDARD, LOCAL_TRIPOSR, LOCAL_TURBO, MESHY_MODEL,
-                   SUPPORTED_MODES, TOKENHUB_MULTIVIEW, TRIPO_MODEL, VIEWS, parse_cloud_views, timestamp)
+from .cloud_models import (CLOUD_MODELS, FILE_CLOUD_MODELS, FILE_MODEL_FIELDS, FILE_PROVIDERS, HI3D, HY_EXPRESS,
+                           MESHY_LITE, MESHY_MODEL, MESHY_STANDARD, MESHY_T25, RODIN, TOKENHUB_MULTIVIEW,
+                           TRIPO_P2)
+from .cloud_run import CloudPending, CloudRun, cloud_provider, cloud_receipt
+from .jobs import (LOCAL_CUSTOM, LOCAL_STANDARD, LOCAL_TRIPOSR, LOCAL_TURBO, SUPPORTED_MODES, VIEWS,
+                   parse_cloud_views, timestamp)
 from .model_catalog import HUNYUAN_SURFACE_NODE, LOCAL_CAPABILITIES, LOCAL_TRIPOSG, needs_comfy
 from .model_files import MODEL_FILES, TRIPOSG_CODE, TRIPOSG_REVISION, U2NET_WEIGHT
 from .progress import STAGES, event, preview_model_path, preview_path
-from .recipes import INCOMPATIBLE, compatible, is_precision, stage_spec
+from .recipes import (
+    REPAIR_POLICY, execution_error, is_cloud_delivery, is_precision, is_print_delivery,
+    repair_input_stage, stage_spec, uses_regional_repair,
+)
 
 
 PACKAGE = Path(os.path.abspath(__file__)).parent
@@ -44,8 +53,13 @@ TOKENHUB_URL = 'https://tokenhub.tencentmaas.com/v1'
 TOKENHUB_MODELS = ('hy-3d-3.0', 'hy-3d-3.1')
 MESHY_URL = 'https://api.meshy.ai/openapi/v1'
 MESHY_MULTI_IMAGE = '/multi-image-to-3d'
+MESHY_SINGLE_IMAGE = '/image-to-3d'
 TRIPO_URL = 'https://openapi.tripo3d.com/v3'
 TRIPO_VERSION = 'v3.1-20260211'
+TRIPO_P2_VERSION = 'P2-20260801'
+FAL_URL = 'https://queue.fal.run'
+FAL_MODEL = 'fal-ai/trellis-2'
+FAL_ROUTE = '/' + FAL_MODEL
 
 
 def hunyuan_workflow(views, model_id=LOCAL_TURBO):
@@ -85,9 +99,10 @@ class WorkflowError(Exception):
 
 
 class EndpointHTTPError(WorkflowError):
-    def __init__(self, status):
+    def __init__(self, status, retry_after=None):
         super().__init__('接口返回 HTTP {}。'.format(status), 'endpoint_http_error')
         self.status = status
+        self.retry_after = retry_after
 
 
 class NoRedirectHandler(HTTPRedirectHandler):
@@ -138,6 +153,7 @@ class Settings:
         self.tokenhub_key = env.get('TOKENHUB_API_KEY')
         self.meshy_key = env.get('MESHY_API_KEY')
         self.tripo_key = env.get('TRIPO_API_KEY')
+        self.fal_key = env.get('FAL_KEY')
         self.tokenhub_model = env.get('FABLE_TOKENHUB_MODEL', 'hy-3d-3.1')
         self.tokenhub_face_count = int(env.get('FABLE_TOKENHUB_FACE_COUNT', '150000'))
         if self.tencent_model not in ('3.0', '3.1') or not 3000 <= self.face_count <= 1500000:
@@ -147,7 +163,7 @@ class Settings:
 
     @property
     def default_local_model(self):
-        return LOCAL_CUSTOM if self.workflow_path else LOCAL_TURBO
+        return LOCAL_TURBO
 
     def local_catalog(self):
         checkpoints = self.tools / 'ComfyUI_windows_portable' / 'ComfyUI' / 'models' / 'checkpoints'
@@ -159,7 +175,7 @@ class Settings:
                            'requirements': checkpoint})
         installed = not self.triposr_missing()
         models.append({**LOCAL_CAPABILITIES[LOCAL_TRIPOSR].public(LOCAL_TRIPOSR),
-                       'installed': installed, 'installation': '已找到运行文件' if installed else '待配置',
+                       'installed': installed, 'selectable': False, 'installation': '已找到运行文件' if installed else '待配置',
                        'requirements': '将 TripoSR、独立 Python 环境与权重放入工具目录。'})
         models.append({**LOCAL_CAPABILITIES[LOCAL_TRIPOSG].public(LOCAL_TRIPOSG),
                        'installed': not self.triposg_missing(), 'selectable': False,
@@ -168,7 +184,7 @@ class Settings:
         if self.workflow_path:
             installed = Path(self.workflow_path).is_file()
             models.append({**LOCAL_CAPABILITIES[LOCAL_CUSTOM].public(LOCAL_CUSTOM), 'label': self.comfy_model,
-                           'installed': installed, 'installation': '已找到工作流' if installed else '待配置',
+                           'installed': installed, 'selectable': False, 'installation': '已找到工作流' if installed else '待配置',
                            'requirements': '使用 FABLE_COMFY_WORKFLOW 指定的 API 工作流。'})
         return models
 
@@ -206,16 +222,19 @@ class Settings:
                 if model['id'] in HUNYUAN_MODELS:
                     result['geometry_output_node'] = LOCAL_CAPABILITIES[selected].output_node
             return result
-        if cloud_model == TRIPO_MODEL:
-            if not self.tripo_key:
-                raise ValueError('请先在设置中保存 Tripo API Key。')
-            return {'planning': self.ollama_model, 'geometry': 'Tripo H3.1 高精度白模',
-                    'tripo_model': TRIPO_VERSION}
-        if cloud_model == MESHY_MODEL:
-            if not self.meshy_key:
-                raise ValueError('请先在设置中保存 Meshy API Key。')
-            return {'planning': self.ollama_model, 'geometry': 'Meshy 7.1 Ultra 2K',
-                    'meshy_model': MESHY_MODEL, 'meshy_resolution': '2k'}
+        provider = FILE_CLOUD_MODELS.get(cloud_model)
+        if provider:
+            if not getattr(self, provider + '_key'):
+                raise ValueError('请先在设置中保存 {} API Key。'.format({'tripo': 'Tripo', 'meshy': 'Meshy', 'fal': 'fal'}[provider]))
+            models = {'planning': self.ollama_model, 'geometry': CLOUD_MODELS[cloud_model]['label']}
+            if provider == 'tripo':
+                models['tripo_model'] = TRIPO_P2_VERSION if cloud_model == TRIPO_P2 else TRIPO_VERSION
+            elif provider == 'meshy':
+                models.update(meshy_model=MESHY_MODEL if cloud_model == MESHY_STANDARD else cloud_model,
+                              meshy_resolution='2k' if cloud_model == MESHY_MODEL else 'standard')
+            else:
+                models['fal_model'] = FAL_MODEL
+            return models
         if cloud_model and not self.tokenhub_key:
             raise ValueError('请先在设置中保存 TokenHub API Key。')
         models = {'planning': self.ali_model,
@@ -223,23 +242,25 @@ class Settings:
         if kind == 'figurine' and self.tokenhub_key:
             native = cloud_model == TOKENHUB_MULTIVIEW
             selected = 'hy-3d-3.1' if native else cloud_model or self.tokenhub_model
-            models.update(geometry='TokenHub ' + selected + (' 原生多视角' if native else ''),
-                          tokenhub_model=selected, face_count=self.tokenhub_face_count)
+            label = CLOUD_MODELS[selected]['label'] if selected not in TOKENHUB_MODELS else (
+                'TokenHub ' + selected + (' 原生多视角' if native else ''))
+            models.update(geometry=label, tokenhub_model=selected, face_count=(max(100000, self.tokenhub_face_count)
+                          if selected == HI3D else self.tokenhub_face_count))
         else:
             models.update(tencent_model=self.tencent_model, tencent_region=self.tencent_region, face_count=self.face_count)
         return models
 
     def public(self):
         return {
-            'local': {'planning': self.ollama_model, 'geometry': self.comfy_model,
-                      'workflow_configured': not self.workflow_path or Path(self.workflow_path).is_file(),
+            'local': {'planning': self.ollama_model, 'geometry': LOCAL_CAPABILITIES[self.default_local_model].label,
+                      'workflow_configured': True,
                       'models': [model for model in self.local_catalog() if model.get('selectable', True)],
                       'default_model': self.default_local_model},
             'cloud_api': {'planning': self.ali_model, 'geometry': self.models('cloud_api', 'figurine')['geometry'],
                           'planning_configured': bool(self.ali_key),
                           'geometry_configured': bool(self.tokenhub_key or self.tencent_id and self.tencent_key and self.tencent_region),
-                          'tokenhub_configured': bool(self.tokenhub_key), 'meshy_configured': bool(self.meshy_key),
-                          'tripo_configured': bool(self.tripo_key)},
+                          'tokenhub_configured': bool(self.tokenhub_key),
+                          **{provider + '_configured': bool(getattr(self, provider + '_key')) for provider in FILE_PROVIDERS}},
             'blender': bool(self.blender and Path(self.blender).is_file()),
             'freecad': bool(self.freecad and Path(self.freecad).is_file()),
         }
@@ -261,6 +282,18 @@ class Settings:
         return graph
 
 
+def retry_after_seconds(value):
+    if not value:
+        return None
+    try:
+        if value.isascii() and value.isdigit():
+            return min(int(value), 3600)
+        seconds = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+        return max(0, min(3600, int(seconds) + 1))
+    except (OverflowError, TypeError, ValueError):
+        return None
+
+
 def fetch(url, payload=None, headers=None, local=False, timeout=30, limit=10 * 1024 * 1024):
     request = Request(url, data=payload, headers=headers or {})
     if local:
@@ -274,7 +307,7 @@ def fetch(url, payload=None, headers=None, local=False, timeout=30, limit=10 * 1
             content = response.read(limit + 1)
             declared_size = response.headers.get('Content-Length', '')
     except HTTPError as error:
-        raise EndpointHTTPError(error.code) from None
+        raise EndpointHTTPError(error.code, retry_after_seconds(error.headers.get('Retry-After')) if error.headers else None) from None
     except HTTPException:
         raise WorkflowError('接口响应中断，请恢复任务后重试。', 'transfer_interrupted') from None
     except (URLError, TimeoutError, OSError):
@@ -312,6 +345,11 @@ def image_data(path):
     return base64.b64encode(path.read_bytes()).decode('ascii')
 
 
+def image_data_url(path):
+    mime = 'png' if path.suffix == '.png' else 'jpeg'
+    return 'data:image/{};base64,{}'.format(mime, image_data(path))
+
+
 def agent_reply(settings, job, prompt, schema, directory, with_views=False):
     if job['request']['mode'] == 'local' or job['models'].keys() & FILE_MODEL_FIELDS:
         response = json_api(settings.ollama + '/api/generate', {
@@ -342,12 +380,12 @@ def agent_reply(settings, job, prompt, schema, directory, with_views=False):
 
 def plan(settings, job, directory):
     task = job['request']
-    asset = task.get('pipeline') == 'asset'
+    with_rig = task.get('pipeline') == 'asset' and (not is_cloud_delivery(task) or task.get('bind_rig'))
     prompt = ('按原始任务给出加工提醒。用中文以 JSON 对象输出 summary（文字）和 checks（文字数组）。'
               '不可更改已填尺寸、机型或材料，也不可推断缺失的装配间隙。\n' + json.dumps(task, ensure_ascii=False))
     schema = {'type': 'object', 'properties': {'summary': {'type': 'string'},
               'checks': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['summary', 'checks']}
-    if asset:
+    if with_rig:
         profiles = ['rigid'] if task['kind'] == 'dimension' else ['rigid', 'bust', 'humanoid']
         schema['properties']['rig_profile'] = {'type': 'string', 'enum': profiles}
         schema['required'].append('rig_profile')
@@ -356,7 +394,7 @@ def plan(settings, job, directory):
     try:
         text = agent_reply(settings, job, prompt, schema, directory, with_views=True)
         parsed = read_plan(text)
-        if asset:
+        if with_rig:
             profile = json.loads(text).get('rig_profile')
             if profile not in profiles:
                 raise WorkflowError('Agent 未给出有效的绑定类型。', 'invalid_asset_plan')
@@ -367,8 +405,9 @@ def plan(settings, job, directory):
         description = task['description']
         profile = 'bust' if '胸像' in task['title'] or '胸像绑定' in description else (
             'humanoid' if '人形绑定' in description else 'rigid')
-        parsed = {'summary': description or task['title'], 'checks': ['复测模型尺寸', '按要求检查网格闭合'],
-                  'rig_profile': profile}
+        parsed = {'summary': description or task['title'], 'checks': ['复测模型尺寸', '按要求检查网格闭合']}
+        if with_rig:
+            parsed['rig_profile'] = profile
         event(directory, 'plan', '本机规划模型暂不可用，采用基础生产计划。', level='warning')
     write_json(directory / 'plan.json', {'input': task, 'plan': parsed})
 
@@ -700,7 +739,7 @@ def tencent_submission_failure(details, code=None, request_id=None, message=None
                          'tencent_submit_unknown')
 
 
-def cloud_geometry(settings, job, directory, details, persist):
+def cloud_geometry(settings, job, directory, details, persist, *, execution=None):
     client, models, region = tencent(settings, job)
     attempt = details.get('tencent_attempt')
     if attempt is None:
@@ -714,6 +753,8 @@ def cloud_geometry(settings, job, directory, details, persist):
             payload['MultiViewImages'] = [{'ViewType': view, 'ViewImageBase64': data} for view, data in images.items()]
         request = models.SubmitHunyuanTo3DProJobRequest()
         request.from_json_string(json.dumps(payload))
+        if execution:
+            execution.mark('submitting')
         attempt = {'started_at': timestamp(), 'region': region}
         details['tencent_attempt'] = attempt
         persist()
@@ -739,9 +780,14 @@ def cloud_geometry(settings, job, directory, details, persist):
     for _ in range(120):
         try:
             reply = client.QueryHunyuanTo3DProJob(request)
-        except Exception:
-            raise WorkflowError('腾讯查询失败。恢复任务时继续查询原编号。') from None
+        except Exception as error:
+            code = str(getattr(error, 'code', ''))
+            transient = code.startswith(('RequestLimitExceeded', 'InternalError', 'ClientNetworkError'))
+            raise WorkflowError('腾讯查询失败。恢复任务时继续查询原编号。',
+                                'endpoint_unreachable' if transient else 'tencent_query_failed') from None
         if reply.Status == 'DONE':
+            if execution:
+                execution.mark('downloading')
             attempt.update(credits=reply.ResultCreditConsumed, credit_details=reply.ResultCreditDetails)
             persist()
             file = next((file for file in reply.ResultFile3Ds or [] if str(file.Type).upper() == 'GLB'), None)
@@ -754,6 +800,8 @@ def cloud_geometry(settings, job, directory, details, persist):
             attempt['error_code'] = reply.ErrorCode
             persist()
             raise WorkflowError('腾讯几何任务失败。重新生成可能产生费用。')
+        if execution:
+            execution.wait('remote_queue' if reply.Status == 'WAIT' else 'remote_generate')
         time.sleep(5)
     raise WorkflowError('腾讯任务仍在等待或运行。恢复时继续查询原编号。')
 
@@ -776,31 +824,76 @@ def tokenhub_failure_details(reply, api_key):
         if isinstance(value, str) and value.strip():
             if api_key:
                 value = value.replace(api_key, '[已隐藏]')
+            value = re.sub(r'https?://[^\s"<>]+', '[图片地址已隐藏]', value)
             diagnostics[name] = ' '.join(value.split())[:limit]
     code = '（{}）'.format(diagnostics['code']) if 'code' in diagnostics else ''
     reason = '腾讯返回「{}」。'.format(diagnostics['message']) if 'message' in diagnostics else ''
     return diagnostics, 'TokenHub 几何任务失败{}。{}重新生成可能产生费用。'.format(code, reason)
 
 
-def tokenhub_geometry(settings, job, directory, details, persist):
+def tokenhub_payload(job, directory):
+    task = job['request']
+    model = job['models']['tokenhub_model']
+    faces = job['models']['face_count']
+    views = {}
+    if task.get('cloud_views'):
+        try:
+            mode = CLOUD_MODELS[task['cloud_model']]['url_mode']
+            views = parse_cloud_views(json.loads((directory / CLOUD_VIEWS_FILE).read_text(encoding='utf-8')), mode)
+            if list(views) != task['cloud_views']:
+                raise ValueError
+        except (OSError, KeyError, ValueError):
+            raise WorkflowError('多视角图片地址无法读取，请检查输入或新建任务。', 'invalid_cloud_views') from None
+    if model == RODIN:
+        if not views:
+            raise WorkflowError('Rodin 需要正面图的公网 HTTPS 地址。', 'invalid_cloud_views')
+        labels = {'front': 'F', 'left': 'L', 'back': 'B', 'right': 'R', 'left_front': 'FL'}
+        return {'model': model, 'tier': 'Gen-2.5-Medium', 'material': 'None', 'geometry_file_format': 'glb',
+                'images': list(views.values()), 'image_label': [labels[view] for view in views],
+                'mesh_mode': 'Raw', 'quality_override': min(faces, 1_000_000), 'geometry_instruct_mode': 'faithful'}
+    source = directory / task['source_views']['front']
+    if model == HI3D:
+        payload = {'model': model, 'request_type': 1, 'resolution': '2048quality', 'format': 2, 'face': faces}
+        if views:
+            order = ('front', 'back', 'left', 'right')
+            payload.update(multi_images=[views[view] for view in order if view in views],
+                           multi_images_bit=''.join('1' if view in views else '0' for view in order))
+        else:
+            payload['image_base64'] = image_data(source)
+        return payload
+    if model == HY_EXPRESS:
+        return {'model': model, 'enable_geometry': True, 'result_format': 'glb', 'image_base64': image_data(source)}
+    payload = {'model': model, 'generate_type': 'Geometry', 'face_count': faces, 'image_base64': image_data(source)}
+    if views:
+        payload['multi_view_images'] = [{'view_type': view, 'view_image_url': url} for view, url in views.items()]
+    return payload
+
+
+def tokenhub_glb(reply, model):
+    files = reply.get('data')
+    if model == HI3D:
+        return files.get('url') if isinstance(files, dict) else None
+    if not isinstance(files, list):
+        return None
+    for file in files:
+        if not isinstance(file, dict):
+            continue
+        if file.get('url') and (str(file.get('type')).lower() == 'glb'
+                                or model == RODIN and str(file.get('name')).lower().endswith('.glb')):
+            return file.get('url')
+    return None
+
+
+def tokenhub_geometry(settings, job, directory, details, persist, *, execution=None):
     if not settings.tokenhub_key:
         raise WorkflowError('请在设置中填写 TokenHub API Key。', 'tokenhub_key_missing')
     model = job['models']['tokenhub_model']
     attempt = details.get('tokenhub_attempt')
     if attempt is None:
-        image = image_data(directory / job['request']['source_views']['front'])
-        payload = {'model': model, 'generate_type': 'Geometry', 'face_count': job['models']['face_count'],
-                   'image_base64': image}
-        if job['request'].get('cloud_model') == TOKENHUB_MULTIVIEW:
-            try:
-                views = parse_cloud_views(json.loads((directory / CLOUD_VIEWS_FILE).read_text(encoding='utf-8')))
-                if list(views) != job['request']['cloud_views']:
-                    raise ValueError
-            except (OSError, KeyError, ValueError):
-                raise WorkflowError('多视角图片地址无法读取，请检查输入或新建任务。', 'invalid_cloud_views') from None
-            payload['multi_view_images'] = [{'view_type': view, 'view_image_url': url}
-                                            for view, url in views.items()]
-            event(directory, 'geometry', '向 TokenHub 提交正面图和 {} 个侧背面地址。'.format(len(views)))
+        payload = tokenhub_payload(job, directory)
+        event(directory, 'geometry', '正在向 TokenHub 提交 {}。'.format(job['models']['geometry']))
+        if execution:
+            execution.mark('submitting')
         attempt = {'started_at': timestamp()}
         details['tokenhub_attempt'] = attempt
         persist()
@@ -813,8 +906,8 @@ def tokenhub_geometry(settings, job, directory, details, persist):
                 persist()
                 explanations = {
                     401: '请检查 TokenHub API Key 和开通地域。',
-                    402: '请在 TokenHub 开通 HY‑3D 并检查可用额度。',
-                    403: '请检查 API Key 的 HY‑3D 访问权限。',
+                    402: '请在 TokenHub 开通所选模型并检查可用额度。',
+                    403: '请检查 API Key 对所选模型的访问权限。',
                     429: '请检查 TokenHub 的限额及并发占用。',
                 }
                 reason = explanations.get(error.status, '请检查请求参数和模型服务状态。')
@@ -838,11 +931,15 @@ def tokenhub_geometry(settings, job, directory, details, persist):
         reply = tokenhub_request(settings, '/api/3d/query', {'model': model, 'id': job_id}, timeout=15)
         status = reply.get('status')
         if status == 'completed':
-            files = reply.get('data')
-            path = next((file.get('url') for file in files if isinstance(file, dict)
-                         and str(file.get('type')).lower() == 'glb'), None) if isinstance(files, list) else None
+            if execution:
+                execution.mark('downloading')
+            path = tokenhub_glb(reply, model)
             if not isinstance(path, str) or urlsplit(path).scheme != 'https':
                 raise WorkflowError('TokenHub 未提供有效的 GLB 下载地址。')
+            credits = reply.get('result_credit_consumed', reply.get('credits_consumed'))
+            if type(credits) in (int, float) and 0 <= credits < 1_000_000:
+                attempt['credits'] = credits
+                persist()
             save_glb(directory / GLB_NAME, fetch(path, limit=256 * 1024 * 1024, timeout=120))
             return
         if status == 'failed':
@@ -851,8 +948,10 @@ def tokenhub_geometry(settings, job, directory, details, persist):
             details['paid_confirmation_required'] = True
             persist()
             raise WorkflowError(message, 'tokenhub_generation_failed')
-        if status not in ('queued', 'in_progress'):
+        if status not in ('queued', 'in_progress', 'processing'):
             raise WorkflowError('TokenHub 返回了未知任务状态。恢复时继续查询原编号。')
+        if execution:
+            execution.wait('remote_queue' if status == 'queued' else 'remote_generate')
         time.sleep(5)
     raise WorkflowError('TokenHub 任务仍在等待或运行。恢复时继续查询原编号。')
 
@@ -864,26 +963,29 @@ def meshy_request(settings, route, payload=None, timeout=30):
                     timeout=timeout)
 
 
-def meshy_geometry(settings, job, directory, details, persist):
+def meshy_geometry(settings, job, directory, details, persist, *, execution=None):
     if not settings.meshy_key:
         raise WorkflowError('请在设置中填写 Meshy API Key。', 'meshy_key_missing')
+    model = job['models']['meshy_model']
+    route = MESHY_SINGLE_IMAGE if model == MESHY_T25 else MESHY_MULTI_IMAGE
     attempt = details.get('meshy_attempt')
     if attempt is None:
         sources = job['request']['source_views']
-        images = []
-        for view in VIEWS:  # Meshy assigns the first image to the front view.
-            if view in sources:
-                path = directory / sources[view]
-                mime = 'png' if path.suffix == '.png' else 'jpeg'
-                images.append('data:image/{};base64,{}'.format(mime, image_data(path)))
-        payload = {'ai_model': job['models']['meshy_model'], 'geometry_resolution': job['models']['meshy_resolution'],
-                   'image_urls': images, 'should_texture': False, 'should_remesh': False, 'target_formats': ['glb']}
+        images = [image_data_url(directory / sources[view]) for view in VIEWS if view in sources]
+        payload = {'ai_model': model, 'should_texture': False, 'target_formats': ['glb']}
+        if model == MESHY_T25:
+            payload.update(model_type='smart-topology', image_url=images[0], target_polycount=15000)
+        else:
+            payload.update(geometry_resolution=job['models']['meshy_resolution'], image_urls=images,
+                           should_remesh=model == MESHY_LITE)
+        if execution:
+            execution.mark('submitting')
         attempt = {'started_at': timestamp()}
         details['meshy_attempt'] = attempt
         persist()
-        event(directory, 'geometry', '向 Meshy 提交 {} 张参考图，生成 Ultra 2K 白模。'.format(len(images)), .08)
+        event(directory, 'geometry', '向 Meshy 提交 {} 张参考图。'.format(len(images)), .08)
         try:
-            reply = meshy_request(settings, MESHY_MULTI_IMAGE, payload, timeout=90)
+            reply = meshy_request(settings, route, payload, timeout=90)
         except EndpointHTTPError as error:
             if error.status in (400, 401, 402, 403, 404, 413, 415, 422, 429):
                 attempt.update(status='rejected', http_status=error.status)
@@ -912,7 +1014,7 @@ def meshy_geometry(settings, job, directory, details, persist):
     progress = -1
     for _ in range(180):
         try:
-            reply = meshy_request(settings, MESHY_MULTI_IMAGE + '/' + quote(task_id, safe=''), timeout=20)
+            reply = meshy_request(settings, route + '/' + quote(task_id, safe=''), timeout=20)
         except EndpointHTTPError as error:
             if error.status in (404, 410):
                 raise WorkflowError('Meshy 暂时查不到原任务。请核对 API Key 所属账号及任务保留期。',
@@ -920,6 +1022,8 @@ def meshy_geometry(settings, job, directory, details, persist):
             raise
         status = reply.get('status')
         if status == 'SUCCEEDED':
+            if execution:
+                execution.mark('downloading')
             files = reply.get('model_urls')
             url = files.get('glb') if isinstance(files, dict) else None
             address = urlsplit(url) if isinstance(url, str) else None
@@ -942,6 +1046,8 @@ def meshy_geometry(settings, job, directory, details, persist):
         if status not in ('PENDING', 'IN_PROGRESS'):
             raise WorkflowError('Meshy 返回未知状态。恢复时继续查询原任务。', 'meshy_status_unknown')
         percent = reply.get('progress')
+        if execution:
+            execution.wait('remote_queue' if status == 'PENDING' else 'remote_generate', percent)
         if type(percent) in (int, float) and 0 <= percent <= 100 and percent > progress:
             progress = percent
             event(directory, 'geometry', 'Meshy 生成进度 {:.0f}%。'.format(progress), .13 + .73 * progress / 100)
@@ -992,7 +1098,16 @@ def tripo_upload(settings, path):
     return token
 
 
-def tripo_geometry(settings, job, directory, details, persist):
+def tripo_geometry(settings, job, directory, details, persist, *, execution=None):
+    model = job['models']['tripo_model']
+    quad = model == TRIPO_P2_VERSION
+    if quad:
+        if not execution and (not settings.blender or not Path(settings.blender).is_file()):
+            raise WorkflowError('Tripo P2 需要 Blender 导入四边面 FBX。请先配置 Blender。', 'tool_not_configured')
+        if file_size(directory / QUAD_FBX):
+            if not execution:
+                tripo_preview_glb(settings, directory)
+            return
     tripo_headers(settings)
     attempt = details.get('tripo_attempt')
     if attempt is None:
@@ -1004,8 +1119,8 @@ def tripo_geometry(settings, job, directory, details, persist):
                     {'front': '正面', 'left': '左侧', 'back': '背面', 'right': '右侧'}[view]),
                     .02 + .08 * len(tokens) / len(sources))
                 tokens[view] = tripo_upload(settings, directory / sources[view])
-        payload = {'model': job['models']['tripo_model'], 'geometry_quality': 'detailed',
-                   'texture': False, 'pbr': False, 'export_uv': False}
+        payload = {'model': model, 'texture': False, 'pbr': False, 'export_uv': False}
+        payload.update({'quad': True, 'face_limit': 15000} if quad else {'geometry_quality': 'detailed'})
         if len(tokens) > 1:
             route = '/generation/multiview-to-model'
             payload['inputs'] = [{view: token} for view, token in tokens.items()]
@@ -1013,10 +1128,12 @@ def tripo_geometry(settings, job, directory, details, persist):
             route = '/generation/image-to-model'
             payload['input'] = tokens['front']
 
+        if execution:
+            execution.mark('submitting')
         attempt = {'started_at': timestamp()}
         details['tripo_attempt'] = attempt
         persist()
-        event(directory, 'geometry', '已上传参考图，正在提交 Tripo 高精度白模任务。', .10)
+        event(directory, 'geometry', '已上传参考图，正在提交 Tripo 生成任务。', .10)
         rejected = None
         try:
             reply = tripo_request(settings, route, payload, timeout=90)
@@ -1045,12 +1162,15 @@ def tripo_geometry(settings, job, directory, details, persist):
         persist()
         raise WorkflowError('Tripo 提交结果未知。重新提交可能产生费用。', 'tripo_submit_unknown')
 
-    event(directory, 'geometry', '正在查询 Tripo 原任务。', .13)
+    if not execution:
+        event(directory, 'geometry', '正在查询 Tripo 原任务。', .13)
     progress = -1
     for _ in range(180):
         reply = tripo_request(settings, '/tasks/' + quote(task_id, safe=''), timeout=20)
         status = reply.get('status')
         if status == 'success':
+            if execution:
+                execution.mark('downloading')
             output = reply.get('output')
             url = output.get('model_url') if isinstance(output, dict) else None
             try:
@@ -1058,14 +1178,24 @@ def tripo_geometry(settings, job, directory, details, persist):
             except ValueError:
                 address = None
             if not address or address.scheme != 'https' or not address.hostname or address.username is not None:
-                raise WorkflowError('Tripo 尚未提供有效的 GLB 地址。恢复时继续查询原任务。', 'tripo_result_missing')
+                raise WorkflowError('Tripo 尚未提供有效的模型地址。恢复时继续查询原任务。', 'tripo_result_missing')
             credits = reply.get('credits_consumed')
             if type(credits) in (int, float) and 0 <= credits < 1_000_000:
                 attempt['credits'] = credits
             attempt['status'] = status
             persist()
-            event(directory, 'geometry', 'Tripo 白模已生成，正在下载 GLB。', .93)
-            save_glb(directory / GLB_NAME, fetch(url, limit=256 * 1024 * 1024, timeout=120))
+            event(directory, 'geometry', 'Tripo 白模已生成，正在下载 {}。'.format('FBX' if quad else 'GLB'), .93)
+            content = fetch(url, limit=256 * 1024 * 1024, timeout=120)
+            if quad:
+                if not content.startswith(b'Kaydara FBX Binary  \x00\x1a\x00'):
+                    raise WorkflowError('Tripo P2 未返回可用的四边面 FBX。恢复时继续查询原任务。', 'invalid_geometry_file')
+                temporary = directory / (QUAD_FBX + '.tmp')
+                temporary.write_bytes(content)
+                temporary.replace(directory / QUAD_FBX)
+                if not execution:
+                    tripo_preview_glb(settings, directory)
+            else:
+                save_glb(directory / GLB_NAME, content)
             return
         if status in ('failed', 'cancelled', 'banned', 'expired'):
             attempt['status'] = status
@@ -1078,6 +1208,8 @@ def tripo_geometry(settings, job, directory, details, persist):
         if status not in ('queued', 'running'):
             raise WorkflowError('Tripo 返回未知状态。恢复时继续查询原任务。', 'tripo_status_unknown')
         reported = reply.get('progress')
+        if execution:
+            execution.wait('remote_queue' if status == 'queued' else 'remote_generate', reported)
         if type(reported) in (int, float) and progress < reported <= 100:
             progress = max(0, reported)
             event(directory, 'geometry', 'Tripo 生成进度 {:.0f}%。'.format(progress), .13 + .73 * progress / 100)
@@ -1085,10 +1217,101 @@ def tripo_geometry(settings, job, directory, details, persist):
     raise WorkflowError('Tripo 原任务仍在运行。恢复时继续查询同一编号。', 'tripo_query_timeout')
 
 
+def tripo_preview_glb(settings, directory):
+    if not settings.blender or not Path(settings.blender).is_file():
+        raise WorkflowError('请配置 Blender 以转换四边面预览。Tripo 原始 FBX 已保留。', 'tool_not_configured')
+    event(directory, 'geometry', '四边面 FBX 已保存，正在转换工作台预览。', .95)
+    command = [settings.blender, '--background', '--factory-startup', '--python-exit-code', '1',
+               '--python', str(WORKERS / 'asset.py'), '--', 'quad_preview', str(directory)]
+    with TemporaryDirectory(prefix='.quad-', dir=str(directory)) as folder:
+        staging = Path(folder)
+        try:
+            run_tool(command, staging, 240, directory)
+        except WorkflowError as error:
+            raise WorkflowError('Blender 未能转换四边面预览。已保留 Tripo 原始 FBX，可以恢复本地转换。', error.code) from None
+        if not complete_glb(staging / GLB_NAME):
+            raise WorkflowError('预览转换未完成，四边面 FBX 已保存。', 'geometry_incomplete')
+        (staging / GLB_NAME).replace(directory / GLB_NAME)
+
+
+def fal_request(settings, route, payload=None, timeout=30):
+    if not settings.fal_key:
+        raise WorkflowError('请在设置中填写 fal API Key。', 'fal_key_missing')
+    return json_api(FAL_URL + route, payload, headers={'Authorization': 'Key ' + settings.fal_key}, timeout=timeout)
+
+
+def fal_geometry(settings, job, directory, details, persist, *, execution=None):
+    if not settings.fal_key:
+        raise WorkflowError('请在设置中填写 fal API Key。', 'fal_key_missing')
+    attempt = details.get('fal_attempt')
+    if attempt is None:
+        path = directory / job['request']['source_views']['front']
+        payload = {'image_url': image_data_url(path), 'resolution': '1024', 'texture_size': '2048', 'remesh': True}
+        if execution:
+            execution.mark('submitting')
+        attempt = {'started_at': timestamp()}
+        details['fal_attempt'] = attempt
+        persist()
+        event(directory, 'geometry', '正在向 fal 提交 TRELLIS.2 参考图。', .08)
+        try:
+            reply = fal_request(settings, FAL_ROUTE, payload, timeout=90)
+        except EndpointHTTPError as error:
+            if error.status in (400, 401, 402, 403, 404, 413, 415, 422, 429):
+                attempt.update(status='rejected', http_status=error.status)
+                details.setdefault('fal_prior_attempts', []).append(details.pop('fal_attempt'))
+                persist()
+                raise WorkflowError('fal 拒绝提交（HTTP {}）。请检查凭据、余额或图片。'.format(error.status),
+                                    'fal_submit_rejected') from None
+        except WorkflowError:
+            pass  # Acceptance is unknown if the submit response was interrupted.
+        else:
+            task_id = reply.get('request_id')
+            if isinstance(task_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', task_id):
+                attempt['job_id'] = task_id
+                persist()
+    task_id = attempt.get('job_id')
+    if not task_id:
+        details['paid_confirmation_required'] = True
+        persist()
+        raise WorkflowError('fal 提交结果未知。重新提交可能产生费用。', 'fal_submit_unknown')
+    route = FAL_ROUTE + '/requests/' + quote(task_id, safe='')
+    previous = None
+    for _ in range(180):
+        reply = fal_request(settings, route + '/status', timeout=20)
+        status = reply.get('status')
+        if status == 'COMPLETED':
+            if execution:
+                execution.mark('downloading')
+            try:
+                result = fal_request(settings, route, timeout=30)
+            except EndpointHTTPError as error:
+                if error.status not in (400, 422):
+                    raise
+                details['paid_confirmation_required'] = True
+                persist()
+                raise WorkflowError('fal 原任务未生成模型。重新提交可能产生费用。', 'fal_generation_failed') from None
+            model = result.get('model_glb')
+            url = model.get('url') if isinstance(model, dict) else None
+            if not isinstance(url, str) or urlsplit(url).scheme != 'https':
+                raise WorkflowError('fal 未提供有效的 GLB 下载地址。', 'fal_result_missing')
+            event(directory, 'geometry', 'TRELLIS.2 已生成，正在下载带贴图 GLB。', .93)
+            save_glb(directory / GLB_NAME, fetch(url, limit=256 * 1024 * 1024, timeout=120))
+            return
+        if status not in ('IN_QUEUE', 'IN_PROGRESS'):
+            raise WorkflowError('fal 返回未知任务状态。恢复时继续查询原编号。', 'fal_status_unknown')
+        if execution:
+            execution.wait('remote_queue' if status == 'IN_QUEUE' else 'remote_generate')
+        if status != previous:
+            event(directory, 'geometry', 'fal 正在排队。' if status == 'IN_QUEUE' else 'fal 正在生成模型。')
+            previous = status
+        time.sleep(5)
+    raise WorkflowError('fal 原任务仍在运行。恢复时继续查询同一编号。', 'fal_query_timeout')
+
+
 def tool_environment():
     return {name: value for name, value in os.environ.items() if name not in (
         'DASHSCOPE_API_KEY', 'TENCENTCLOUD_SECRET_ID', 'TENCENTCLOUD_SECRET_KEY', 'TOKENHUB_API_KEY',
-        'MESHY_API_KEY', 'TRIPO_API_KEY')}
+        'MESHY_API_KEY', 'TRIPO_API_KEY', 'FAL_KEY')}
 
 
 def run_tool(command, directory, timeout, source):
@@ -1101,6 +1324,8 @@ def run_tool(command, directory, timeout, source):
                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except OSError:
         raise WorkflowError('建模软件无法启动，请检查可执行文件与运行环境。', 'tool_not_executable') from None
+    except subprocess.TimeoutExpired:
+        raise WorkflowError('本地建模步骤超时。', 'tool_timeout') from None
     except subprocess.SubprocessError:
         raise WorkflowError('建模软件未能完成导出，请确认软件版本和输入文件。', 'export_failed') from None
 
@@ -1178,10 +1403,9 @@ MAX_RECOVERY_ATTEMPTS = 3
 RETRIABLE_FAILURES = {
     'endpoint_unreachable', 'endpoint_http_error', 'transfer_interrupted', 'invalid_asset_plan',
     'geometry_no_output', 'geometry_timeout', 'export_failed', 'export_incomplete',
-    'asset_checkpoint_missing', 'invalid_geometry_file', 'workflow_error',
+    'asset_checkpoint_missing', 'invalid_geometry_file', 'workflow_error', 'tool_timeout',
 }
-RECOVERY_ACTIONS = {'resume': '从失败步骤续跑', 'voxel_fine': '以 384 格重建曲面并重新绑定',
-                    'voxel_medium': '以 256 格重建曲面并重新绑定', 'voxel_dense': '以 512 格重建曲面并重新绑定'}
+RECOVERY_ACTIONS = {'resume': '从失败步骤续跑', 'voxel_fine': '只重建存在非流形缺陷的部件'}
 
 
 def generate_cad_source(settings, directory):
@@ -1206,19 +1430,29 @@ def production_stage(settings, job, directory, step):
     pipeline.mkdir(exist_ok=True)
     report = pipeline / (step + '.json')
     checkpoint = pipeline / (step + '.blend')
-    precision = is_precision(job['request'])
-    printing = precision and job['request'].get('delivery') == 'print'
+    task = job['request']
+    precision = is_precision(task)
+    cloud_delivery = is_cloud_delivery(task)
+    printing = is_print_delivery(task)
     has_texture = step == 'texture' or (step == 'prepare' and precision and not printing)
     source = None
     if precision and step != 'output':
         source = {'geometry': directory / GLB_NAME, 'refine': pipeline / 'refinement.json',
                   'repair': pipeline / 'refine.blend', 'review': pipeline / 'repair.blend',
                   'prepare': pipeline / 'review.blend'}[step]
+    elif cloud_delivery and step != 'output':
+        steps = [name for name, _ in stage_spec(task)][2:]
+        index = steps.index(step)
+        if index:
+            source = pipeline / (steps[index - 1] + '.blend')
+        else:
+            has_quad_source = not printing and task.get('cloud_model') == TRIPO_P2
+            source = directory / (QUAD_FBX if has_quad_source else GLB_NAME)
     source_hash = file_digest(source) if source and file_size(source) else None
     if (step != 'output' and file_size(report) and file_size(checkpoint)
             and (not has_texture or file_size(pipeline / 'texture.png'))):
         cached = json.loads(report.read_text(encoding='utf-8'))
-        if not precision or (cached.get('source_sha256') == source_hash
+        if not (precision or cloud_delivery) or (source_hash and cached.get('source_sha256') == source_hash
                              and cached.get('checkpoint_sha256') == file_digest(checkpoint)
                              and (not has_texture or cached.get('texture_sha256') == file_digest(pipeline / 'texture.png'))):
             return cached
@@ -1226,24 +1460,31 @@ def production_stage(settings, job, directory, step):
         raise WorkflowError('请先配置 Blender 可执行文件。', 'tool_not_configured')
     attempt_file = None
     attempt = None
+    expanded = step == 'repair' and uses_regional_repair(task) and job['details'].get('repair_expanded')
     if step == 'repair':
+        source = pipeline / (repair_input_stage(task) + '.blend')
+        input_hash = file_digest(source) if file_size(source) else None
+        attempt_file = pipeline / 'repair-attempts.json'
+        attempts = json.loads(attempt_file.read_text(encoding='utf-8')) if attempt_file.is_file() else []
         active = next((attempt for attempt in reversed(job['details'].get('recovery', []))
-                       if attempt['action'].startswith('voxel_')), None)
-        if active:
+                       if attempt['action'] == 'voxel_fine' and attempt.get('repair_policy') == REPAIR_POLICY
+                       and attempt.get('input_sha256') == input_hash), None)
+        if active and not uses_regional_repair(task):
             write_json(pipeline / 'recovery.json', active)
         else:
             (pipeline / 'recovery.json').unlink(missing_ok=True)
-        source = pipeline / ('refine.blend' if precision else 'rigging.blend')
         attempt = {'number': active['number'] if active else 0, 'action': active['action'] if active else 'cleanup',
-                   'input_sha256': file_digest(source) if file_size(source) else None}
-        attempt_file = pipeline / 'repair-attempts.json'
-        attempts = json.loads(attempt_file.read_text(encoding='utf-8')) if attempt_file.is_file() else []
+                   'input_sha256': input_hash, 'repair_policy': REPAIR_POLICY}
+        if expanded:
+            attempt['expanded'] = True
         previous = next((item for item in attempts if item['attempt'] == attempt and item.get('failure')), None)
         if previous:
             failure = previous['failure']
             raise WorkflowError(failure['message'], failure['code'], failure.get('metrics'))
     command = [settings.blender, '--background', '--factory-startup', '--python-exit-code', '1',
                '--python', str(WORKERS / 'asset.py'), '--', step, str(directory)]
+    if expanded:
+        command.append('expanded')
     with TemporaryDirectory(prefix='.' + step + '-', dir=str(pipeline)) as scratch:
         staging = Path(scratch)
         try:
@@ -1273,7 +1514,7 @@ def production_stage(settings, job, directory, step):
             if has_texture:
                 (staging / 'texture.png').replace(pipeline / 'texture.png')
             (staging / 'checkpoint.blend').replace(checkpoint)
-            if precision:
+            if precision or cloud_delivery:
                 record.update(source_sha256=source_hash, checkpoint_sha256=file_digest(checkpoint))
                 if has_texture:
                     record['texture_sha256'] = file_digest(pipeline / 'texture.png')
@@ -1292,62 +1533,129 @@ def production_stage(settings, job, directory, step):
         return record
 
 
-def plan_recovery(settings, job, directory, stage, error, persist):
+def plan_recovery(job, directory, stage, error, persist):
     details = job['details']
     if details.get('paid_confirmation_required'):
         return False
     history = details.setdefault('recovery', [])
-    if len(history) >= MAX_RECOVERY_ATTEMPTS:
+    details.pop('auto_recovery_exhausted', None)
+    current = [entry for entry in history if entry['action'] == 'resume' or entry.get('repair_policy') == REPAIR_POLICY]
+    if len(current) >= MAX_RECOVERY_ATTEMPTS:
         details['auto_recovery_exhausted'] = True
-        event(directory, stage, '已执行 3 次自动修复，停止生产并保留最后一次失败记录。', level='error')
+        event(directory, stage, '自动重试已达到上限，保留失败记录。', level='error')
         return False
-    if (error.code in ('asset_topology', 'asset_fidelity_failed') and stage == 'repair'
-            and job['request']['kind'] == 'figurine' and error.metrics.get('closed_required', True)):
-        tried = {entry['action'] for entry in history}
-        order = ('voxel_dense', 'voxel_fine', 'voxel_medium') if is_precision(job['request']) else (
-            'voxel_fine', 'voxel_medium', 'voxel_dense')
-        options = [action for action in order if action not in tried]
+    task = job['request']
+    issue = error.metrics.get('repair_issue')
+    if stage == 'repair' and error.code in ('asset_topology', 'asset_fidelity_failed', 'asset_quality_failed'):
+        if uses_regional_repair(task):
+            event(directory, stage, '已保存本轮局部加工结果和复测记录。', level='warning')
+            return False
+        preserve_native = is_cloud_delivery(task) and not is_print_delivery(task) and (
+            task.get('cloud_model') == TRIPO_P2 or task.get('material_mode') == 'original')
+        if (issue != 'nonmanifold' or not error.metrics.get('input_sha256') or not error.metrics.get('closed_required')
+                or not error.metrics.get('nonmanifold_parts')
+                or task['kind'] != 'figurine' or preserve_native
+                or any(entry['action'] == 'voxel_fine' and entry.get('input_sha256') == error.metrics['input_sha256']
+                       for entry in current)):
+            event(directory, stage, '现有自动修复动作无法安全处理该问题，保留原始网格供复核。', level='warning')
+            return False
+        action = 'voxel_fine'
+        summary = '局部清理后仍存在非流形结构，尝试重建受影响的部件并复测尺寸、曲面和连通性。'
     else:
-        options = ['resume'] if error.code in RETRIABLE_FAILURES else []
-    if not options:
-        return False
-    number = len(history) + 1
-    descriptions = dict(RECOVERY_ACTIONS)
-    event(directory, stage, 'Agent 正在规划第 {}/{} 次修复。'.format(number, MAX_RECOVERY_ATTEMPTS), 0, 'warning')
+        local_stage = stage not in ('plan', 'references', 'geometry')
+        retryable = error.code == 'tool_timeout' if local_stage else error.code in RETRIABLE_FAILURES
+        if not retryable or local_stage and any(entry['action'] == 'resume' and entry['stage'] == stage
+                                               for entry in current):
+            return False
+        action = 'resume'
+        summary = '本地建模超时，沿用已保存的阶段结果续跑一次。' if local_stage else '沿用已保存的结果重新执行当前阶段。'
     summary_metrics = {key: error.metrics[key] for key in (
         'dimensions_mm', 'deviation_mm', 'boundary_edges', 'nonmanifold_edges', 'nonmanifold_vertices',
-        'degenerate_faces', 'repair_method', 'voxel_mm', 'connectivity_changed') if key in error.metrics}
-    context = {'stage': dict(stage_spec(job['request']))[stage], 'failure': str(error), 'metrics': summary_metrics,
-               'previous': [item['action'] for item in history],
-               'allowed_actions': {action: descriptions[action] for action in options}}
-    prompt = ('为 3D 资产生产失败选择一项可执行动作。用简短中文给出原因。保持任务要求、尺寸、公差与参考图，'
-              '不得选择清单以外的动作。输出 JSON 对象 action 和 summary。\n' + json.dumps(context, ensure_ascii=False))
-    schema = {'type': 'object', 'properties': {'action': {'type': 'string', 'enum': options},
-              'summary': {'type': 'string'}}, 'required': ['action', 'summary']}
-    try:
-        reply = json.loads(agent_reply(settings, job, prompt, schema, directory))
-        action, summary = reply['action'], reply['summary']
-        if action not in options or not isinstance(summary, str) or not summary.strip():
-            raise ValueError
-        source = 'agent'
-    except (WorkflowError, KeyError, TypeError, ValueError):
-        action, summary, source = options[0], '规划服务暂不可用，执行预设修复方案。', 'fallback'
-    history.append({'number': number, 'stage': stage, 'code': error.code, 'metrics': summary_metrics,
-                    'failure': str(error), 'action': action, 'summary': summary.strip()[:500], 'source': source})
+        'degenerate_faces', 'repair_method', 'voxel_mm', 'connectivity_changed', 'repair_issue',
+        'nonmanifold_parts') if key in error.metrics}
+    history.append({'number': len(history) + 1, 'stage': stage, 'code': error.code, 'metrics': summary_metrics,
+                    'failure': str(error), 'action': action, 'summary': summary, 'source': 'rule',
+                    **({'repair_policy': REPAIR_POLICY, 'input_sha256': error.metrics['input_sha256']}
+                       if action == 'voxel_fine' else {})})
     persist()
-    event(directory, stage, '{} · {}'.format(descriptions[action], history[-1]['summary']), 0, 'warning')
+    event(directory, stage, '{} · {}'.format(RECOVERY_ACTIONS[action], summary), 0, 'warning')
     return True
 
 
-def run_job(settings, store, job):
+def image_dimensions(path):
+    image = path.read_bytes()
+    if image.startswith(b'\x89PNG\r\n\x1a\n') and image[12:16] == b'IHDR':
+        return int.from_bytes(image[16:20], 'big'), int.from_bytes(image[20:24], 'big')
+    if not image.startswith(b'\xff\xd8\xff'):
+        return 0, 0
+    offset = 2
+    while offset + 4 <= len(image) and image[offset] == 255:
+        offset += 1
+        while offset < len(image) and image[offset] == 255:
+            offset += 1
+        marker = image[offset:offset + 1]
+        if marker in (b'\xda', b'\xd9') or offset + 3 > len(image):
+            break
+        size = int.from_bytes(image[offset + 1:offset + 3], 'big')
+        if size < 2 or offset + 1 + size > len(image):
+            break
+        if marker in (b'\xc0', b'\xc1', b'\xc2', b'\xc3', b'\xc5', b'\xc6', b'\xc7', b'\xc9', b'\xca', b'\xcb',
+                      b'\xcd', b'\xce', b'\xcf') and size >= 7:
+            return int.from_bytes(image[offset + 6:offset + 8], 'big'), int.from_bytes(image[offset + 4:offset + 6], 'big')
+        offset += size + 1
+    return 0, 0
+
+
+def cloud_preflight(settings, job, directory, provider):
+    task = job['request']
+    if not settings.blender or not Path(settings.blender).is_file():
+        raise WorkflowError('请先配置 Blender，以便在生成后加工并导出模型。', 'tool_not_configured')
+    if provider in ('tokenhub', 'tencent') and not settings.ali_key and not file_size(directory / 'plan.json'):
+        raise WorkflowError('请先在模型服务中配置百炼规划凭据。', 'planning_key_missing')
+    sources = task.get('source_views', {})
+    if 'front' not in sources:
+        raise WorkflowError('缺少正面参考图。', 'invalid_cloud_input')
+    for view, relative in sources.items():
+        if min(image_dimensions(directory / relative)) <= 0:
+            raise WorkflowError('参考图 {} 无法读取有效尺寸。请更换 PNG 或 JPEG。'.format(view), 'invalid_cloud_input')
+    try:
+        with TemporaryDirectory(prefix='.cloud-check-', dir=str(directory)) as scratch:
+            Path(scratch, 'test').write_bytes(b'FableSpool')
+    except OSError:
+        raise WorkflowError('工作区无法写入。请检查剩余空间和目录权限。', 'workspace_not_writable') from None
+
+
+def bind_cloud_credentials(settings, job, directory, provider, attempt):
+    if provider == 'tencent':
+        values = [settings.tencent_id, settings.tencent_key, job['models'].get('tencent_region', settings.tencent_region)]
+    else:
+        values = [getattr(settings, provider + '_key')]
+    if not all(values):
+        raise WorkflowError('请先填写当前云端模型的 API 凭据。', provider + '_key_missing')
+    private = directory / '.pipeline' / 'cloud-credential.json'
+    fingerprint = hashlib.sha256(json.dumps([provider, *values]).encode('utf-8')).hexdigest()
+    if attempt and private.is_file():
+        try:
+            saved = json.loads(private.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raise WorkflowError('原云任务的凭据记录无法读取。', 'cloud_credentials_changed') from None
+        if saved != {'fingerprint': fingerprint}:
+            raise WorkflowError('云端凭据或地域已变更。请恢复提交时的配置，再续查原任务。', 'cloud_credentials_changed')
+    else:
+        private.parent.mkdir(exist_ok=True)
+        write_json(private, {'fingerprint': fingerprint})
+
+
+def run_job(settings, store, job, *, lane=None):
     job_id, task, details = job['id'], job['request'], job['details']
     directory = store.directory(job_id)
     stage = job['stage']
     asset = task.get('pipeline') == 'asset'
     stage_names = dict(stage_spec(task))
     precision = is_precision(task)
-    if not compatible(task):
-        store.update(job_id, 'blocked', stage, details, INCOMPATIBLE)
+    error = execution_error(task)
+    if error:
+        store.update(job_id, 'blocked', stage, details, error)
         return
     if task['mode'] not in SUPPORTED_MODES:
         raise ValueError('任务模式不受支持。')
@@ -1356,6 +1664,9 @@ def run_job(settings, store, job):
 
     def persist():
         store.update(job_id, 'running', stage, details)
+
+    provider = cloud_provider(task, job['models']) if lane else None
+    execution = CloudRun(details, persist, lambda label: event(directory, stage, label + '。')) if provider else None
 
     def enter(next_stage):
         nonlocal stage
@@ -1367,6 +1678,9 @@ def run_job(settings, store, job):
     def complete(result):
         first = stage not in results
         results[stage] = result
+        if stage == 'repair':
+            details.pop('auto_recovery_exhausted', None)
+            details.pop('repair_feedback', None)
         persist()
         if first:
             event(directory, stage, stage_names[stage] + '完成。', 1)
@@ -1374,13 +1688,28 @@ def run_job(settings, store, job):
     def execute():
         nonlocal stage
         if committed_outputs(directory, job):
+            if execution:
+                execution.mark('done')
             store.update(job_id, finish_status, finish_stage, details)
             return
         try:
             validate_snapshot(directory, job)
         except ValueError as error:
             raise WorkflowError(str(error), 'invalid_task_snapshot') from None
+        if execution:
+            details.setdefault('cloud_receipt', cloud_receipt(task, job['models']))
+        has_raw = task['kind'] == 'figurine' and complete_glb(directory / GLB_NAME)
+        has_fbx = (job['models'].get('tripo_model') == TRIPO_P2_VERSION and file_size(directory / QUAD_FBX))
+        if execution and lane == 'cloud' and not (has_raw or has_fbx):
+            attempt = details.get(provider + '_attempt')
+            if not attempt:
+                stage = 'plan'
+                execution.mark('checking')
+                cloud_preflight(settings, job, directory, provider)
+            bind_cloud_credentials(settings, job, directory, provider, attempt)
         if not file_size(directory / 'plan.json'):
+            if execution:
+                execution.mark('planning')
             enter('plan')
             plan(settings, job, directory)
         if asset and 'plan' not in results:
@@ -1394,27 +1723,30 @@ def run_job(settings, store, job):
         if asset and task['kind'] == 'dimension':
             enter('geometry')
             generate_cad_source(settings, directory)
-        if task['kind'] == 'figurine' and not complete_glb(directory / GLB_NAME):
-            enter('geometry')
-            if task['mode'] == 'local':
-                started = time.monotonic()
-                with GpuSample() as sample:
-                    local_model = job['models'].get('local_model')
-                    if local_model == LOCAL_TRIPOSR:
-                        triposr_geometry(settings, job, directory)
-                    elif local_model == LOCAL_TRIPOSG:
-                        triposg_geometry(settings, job, directory)
-                    else:
-                        local_geometry(settings, job, directory, details, persist)
-                details.update(geometry_seconds=round(time.monotonic() - started, 1), peak_gpu_mib=sample.peak)
-            elif 'tokenhub_model' in job['models']:
-                tokenhub_geometry(settings, job, directory, details, persist)
-            elif 'meshy_model' in job['models']:
-                meshy_geometry(settings, job, directory, details, persist)
-            elif 'tripo_model' in job['models']:
-                tripo_geometry(settings, job, directory, details, persist)
+        if execution and lane == 'local' and not (has_raw or has_fbx):
+            stage = 'geometry'
+            if not details.get(provider + '_attempt', {}).get('job_id'):
+                raise WorkflowError('本地几何文件缺失。请恢复原文件，或确认费用后新建生成任务。', 'cloud_source_missing')
+            execution.mark('downloading', save=False)
+            store.update(job_id, 'queued', stage, details)
+            return
+        if execution and lane == 'local':
+            execution.mark('processing')
+        if task['kind'] == 'figurine' and not has_raw and not (execution and lane == 'cloud' and has_fbx):
+            if stage != 'geometry' or not execution:
+                enter('geometry')
+            if execution and lane == 'local' and has_fbx:
+                tripo_preview_glb(settings, directory)
             else:
-                cloud_geometry(settings, job, directory, details, persist)
+                selected = provider or cloud_provider(task, job['models'])
+                geometry = {'tokenhub': tokenhub_geometry, 'meshy': meshy_geometry, 'tripo': tripo_geometry,
+                            'fal': fal_geometry, 'tencent': cloud_geometry}[selected]
+                geometry(settings, job, directory, details, persist, **({'execution': execution} if execution else {}))
+        if execution and lane == 'cloud':
+            stage = 'geometry'
+            execution.mark('local_ready', save=False)
+            store.update(job_id, 'queued', stage, details)
+            return
         if asset:
             if 'geometry' not in results:
                 stage = 'geometry'
@@ -1428,43 +1760,68 @@ def run_job(settings, store, job):
                 graph = directory / 'workflow-api.json'
                 if task['kind'] == 'dimension':
                     views = []
-                elif task['mode'] == 'local' or job['models'].keys() & FILE_MODEL_FIELDS:
-                    views = list(task['source_views'])
                 else:
-                    views = ['front', *(task.get('cloud_views') or ())]
+                    views = cloud_receipt(task, job['models'])['views']
                 provenance = {'schema_version': 1, 'source': source,
-                              'model': job['models'].get('local_model'), 'mode': task['mode'], 'used_views': views,
+                              'model': job['models'].get('local_model') or (details.get('cloud_receipt') or {}).get('model'),
+                              'mode': task['mode'], 'used_views': views,
                               'asset': {'path': raw.relative_to(directory).as_posix(), 'sha256': file_digest(raw)}
                               if file_size(raw) else None, **details.get('geometry_source', {})}
                 if file_size(graph):
                     provenance['workflow'] = {'path': graph.name, 'sha256': file_digest(graph)}
                 write_json(pipeline / 'geometry-source.json', provenance)
                 complete({'source': source})
-            for step in ASSET_STAGES:
+            for step in (name for name, _ in stage_spec(task)[2:]):
                 enter(step)
+                if execution and step == 'output':
+                    execution.mark('verifying')
                 if step in results and step != 'output':
                     production_stage(settings, job, directory, step)
                     continue
-                complete(production_stage(settings, job, directory, step))
+                result = production_stage(settings, job, directory, step)
+                complete(result)
+            if execution:
+                execution.mark('done')
             store.update(job_id, finish_status, finish_stage, details)
             return
         stage = 'geometry' if task['kind'] == 'dimension' else 'postprocess'
         persist()
+        if execution:
+            execution.mark('verifying')
         export_outputs(settings, job, directory)
+        if execution:
+            execution.mark('done')
         store.update(job_id, 'awaiting_slice', 'slice', details)
     while True:
         status = 'blocked'
         try:
             execute()
             return
+        except CloudPending:
+            store.update(job_id, 'queued', stage, details)
+            return
         except WorkflowError as failure:
             error = failure
         except Exception:
             status = 'failed'
             error = WorkflowError('此阶段未能完成。请检查配置和输入文件后重试。', 'workflow_error')
+        if execution and lane == 'cloud':
+            attempt = details.get(provider + '_attempt', {})
+            if details.get('paid_confirmation_required') and not attempt.get('job_id'):
+                execution.mark('submission_unknown')
+            transient = (error.code in ('endpoint_unreachable', 'transfer_interrupted') or
+                         isinstance(error, EndpointHTTPError) and (error.status in (408, 429) or error.status >= 500))
+            if attempt.get('job_id') and transient and not details.get('paid_confirmation_required'):
+                try:
+                    execution.retry_transient(getattr(error, 'retry_after', None))
+                except CloudPending:
+                    store.update(job_id, 'queued', stage, details)
+                    return
+        if stage == 'repair' and error.metrics.get('repair_feedback'):
+            details['repair_feedback'] = error.metrics['repair_feedback']
         if asset and stage in stage_names:
             event(directory, stage, str(error), level='error')
-            if plan_recovery(settings, job, directory, stage, error, persist):
+            if plan_recovery(job, directory, stage, error, persist):
                 continue
         details['failure_code'] = error.code
         store.update(job_id, status, stage, details, str(error))

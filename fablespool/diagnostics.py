@@ -1,4 +1,5 @@
 import importlib.util
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -7,6 +8,29 @@ from urllib.parse import urlsplit
 from .jobs import CLOUD_MODELS, FILE_CLOUD_MODELS, LOCAL_CUSTOM, LOCAL_TRIPOSR
 from .model_catalog import LOCAL_TRIPOSG
 from .workflow import HUNYUAN_MODELS, WorkflowError, json_api, tool_environment
+
+
+TOOL_GUIDES = {
+    'blender': 'https://www.blender.org/download/',
+    'freecad': 'https://www.freecad.org/downloads.php',
+    'ollama': 'https://ollama.com/download/windows',
+    'comfy': 'https://docs.comfy.org/installation/comfyui_portable_windows',
+}
+
+
+def tool_candidates(name, tools, *, installed=True):
+    executable = {'blender': 'blender', 'freecad': 'FreeCAD'}[name]
+    locations = [Path(path) for var in ('ProgramFiles', 'ProgramW6432', 'LOCALAPPDATA')
+                 if installed and (path := os.environ.get(var))]
+    patterns = (('blender*/blender.exe', 'Blender Foundation/Blender */blender.exe',
+                 'Programs/Blender*/blender.exe') if name == 'blender'
+                else ('FreeCAD*/bin/FreeCAD.exe', 'FreeCAD*/FreeCAD.exe', 'Programs/FreeCAD*/bin/FreeCAD.exe'))
+    found = {p.resolve() for root in (tools, *locations) for pattern in patterns
+             for p in root.glob(pattern) if p.is_file()}
+    for candidate in (shutil.which(executable) if installed else None, tools / (executable + '.exe')):
+        if candidate and Path(candidate).is_file():
+            found.add(Path(candidate).resolve())
+    return sorted(found)
 
 
 def check(identifier, label, status, message):
@@ -86,9 +110,9 @@ def tool_check(name, configured, variable):
 def cloud_checks(settings, kind, cloud_model=None):
     if cloud_model in FILE_CLOUD_MODELS:
         provider = FILE_CLOUD_MODELS[cloud_model]
-        name = provider.title()
+        name = 'fal' if provider == 'fal' else provider.title()
         if getattr(settings, provider + '_key'):
-            return [check(provider, name, 'configured', '凭据已配置，可在设置中查询余额。')]
+            return [check(provider, name, 'configured', '凭据已配置，可在设置中测试连接。')]
         return [check(provider, name, 'missing_config', '请在设置中填写 {} API Key。'.format(name))]
     if not settings.ali_key:
         ali = check('dashscope', '百炼', 'missing_config', '请在右上角设置中填写百炼 API Key。')
@@ -119,6 +143,7 @@ def diagnose(settings, mode, kind, cloud_model=None, local_model=None):
         raise ValueError('请选择有效的模式和任务类型。')
     if cloud_model and (mode != 'cloud_api' or kind != 'figurine' or cloud_model not in CLOUD_MODELS):
         raise ValueError('请选择有效的云端手办模型。')
+    selected = None
     if mode == 'local' or local_model is not None:
         selected = (LOCAL_TRIPOSG if mode == 'local' and kind == 'figurine' and local_model == LOCAL_TRIPOSG else
                     settings.models(mode, kind, cloud_model, local_model=local_model).get('local_model'))
@@ -137,6 +162,8 @@ def diagnose(settings, mode, kind, cloud_model=None, local_model=None):
             checks.extend(comfy_checks(settings, selected))
     else:
         checks = cloud_checks(settings, kind, cloud_model)
+        if cloud_model in FILE_CLOUD_MODELS:
+            checks.extend(ollama_checks(settings))
     if kind == 'dimension':
         checks.append(tool_check('FreeCAD', settings.freecad, 'FABLE_FREECAD'))
     checks.append(tool_check('Blender', settings.blender, 'FABLE_BLENDER'))

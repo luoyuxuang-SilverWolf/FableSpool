@@ -26,7 +26,7 @@ class LocalModelsTest(TestCase):
         config, _ = self.api.request('/api/config')
         self.assertEqual(set(config) & {'local', 'hybrid', 'cloud_api'}, {'local', 'cloud_api'})
         self.assertEqual(config['local']['default_model'], LOCAL_TURBO)
-        self.assertEqual([model['id'] for model in config['local']['models']], [LOCAL_TURBO, LOCAL_STANDARD, LOCAL_TRIPOSR])
+        self.assertEqual([model['id'] for model in config['local']['models']], [LOCAL_TURBO, LOCAL_STANDARD])
         for model, checkpoint, steps in ((LOCAL_TURBO, HUNYUAN_CHECKPOINT, 20),
                                          (LOCAL_STANDARD, HUNYUAN_STANDARD_CHECKPOINT, 50)):
             with self.subTest(model=model):
@@ -35,7 +35,9 @@ class LocalModelsTest(TestCase):
                 self.assertEqual(status, 201)
                 self.assertEqual(job['request']['local_model'], model)
                 self.assertEqual(job['models']['local_model'], model)
-                graph = json.loads((self.store.directory(job['id']) / 'workflow-api.json').read_text(encoding='utf-8'))
+                self.assertEqual(job['request']['quality_preset'], 'precision')
+                self.assertEqual(job['request']['delivery'], 'print')
+                graph = self.settings.workflow(job['request']['source_views'], model)
                 self.assertEqual(graph['checkpoint']['inputs']['ckpt_name'], checkpoint)
                 self.assertEqual(graph['shape']['inputs']['steps'], steps)
                 self.assertEqual(set(graph['views']['inputs']), {'front','left','back','right'})
@@ -43,13 +45,19 @@ class LocalModelsTest(TestCase):
 
     def test_hunyuan_regenerates_a_legacy_failure_with_the_same_local_model(self):
         request, images = parse_request(dict(asset_form(), local_model=LOCAL_STANDARD))
+        request.pop('quality_preset')
+        request.pop('delivery')
         models = self.settings.models('local', 'figurine', local_model=LOCAL_STANDARD)
         legacy_graph = {'mesh': {'class_type': 'VoxelToMesh', 'inputs': {'algorithm': 'surface net'}}}
         original = self.store.create(request, {**models, 'workflow_revision': 'hunyuan-mv-1'}, images, legacy_graph)
         self.store.update(original['id'], 'blocked', 'repair', {})
+        self.assertIsNone(self.store.claim())
+        with self.assertRaisesRegex(ValueError, '仅支持高精度'):
+            parse_request(dict(asset_form(), quality_preset='standard'))
         created, status = self.api.request('/api/jobs/' + original['id'] + '/clone', {'same_local': True})
         self.assertEqual(status, 201)
         self.assertEqual(created['request']['mode'], 'local')
+        self.assertEqual(created['request']['quality_preset'], 'precision')
         self.assertEqual(created['models']['local_model'], LOCAL_STANDARD)
         self.assertEqual(created['models']['workflow_revision'], HUNYUAN_REVISION)
         self.assertEqual(created['details']['source_job'], original['id'])
@@ -78,7 +86,7 @@ class LocalModelsTest(TestCase):
         self.assertEqual(job['details']['geometry_source']['foreground_views'], ['front'])
 
     def test_local_selector_rejects_multiple_triposr_views_and_new_fusion(self):
-        with self.assertRaisesRegex(ValueError, '一张正面'):
+        with self.assertRaisesRegex(ValueError, '支持高精度'):
             parse_request(dict(asset_form(), local_model=LOCAL_TRIPOSR, images={'front': PNG, 'left': PNG}))
         with self.assertRaisesRegex(ValueError, '有效的模式'):
             parse_request(dict(asset_form(), mode='hybrid'))
@@ -88,7 +96,9 @@ class LocalModelsTest(TestCase):
             marker = self.settings.triposr / name
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_bytes(b'fixture')
-        job, _ = self.api.request('/api/jobs', dict(asset_form(), local_model=LOCAL_TRIPOSR))
+        request, images = parse_request(asset_form())
+        model = {'local_model': LOCAL_TRIPOSR, 'workflow_revision': 'triposr-1'}
+        job = self.store.create(request, model, images)
         run = self.store.directory(job['id'])
         self.assertFalse((run / 'workflow-api.json').exists())
 

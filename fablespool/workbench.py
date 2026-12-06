@@ -1,4 +1,4 @@
-"""Shared JSON operations for the browser and the Windows workbench."""
+"""JSON operations for the Windows desktop workbench."""
 
 import hashlib
 import json
@@ -8,13 +8,18 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .api_errors import ApiError
-from .artifacts import FINAL_STATES, available_artifacts, complete_glb, required_outputs, validate_snapshot
+from .artifacts import FINAL_STATES, GLB_NAME, QUAD_FBX, available_artifacts, complete_glb, file_size, required_outputs, validate_snapshot
 from .diagnostics import diagnose
-from .jobs import FILE_CLOUD_MODELS, FILE_MODEL_FIELDS, LOCAL_TRIPOSR, TOKENHUB_MULTIVIEW, parse_request
+from .cloud_models import CLOUD_MODELS, CLOUD_OPTIONS, FILE_CLOUD_MODELS, FILE_MODEL_FIELDS, FILE_PROVIDERS
+from .jobs import parse_cloud_delivery, parse_request
 from .local_models import LocalModels
-from .model_catalog import LOCAL_STANDARD, LOCAL_TURBO
+from .model_catalog import PRECISION_MODELS
 from .progress import live_state, preview_model_path, preview_path
-from .recipes import INCOMPATIBLE, PRECISION, STANDARD, compatible, is_precision, stage_list, stage_spec
+from .recipes import (
+    CLOUD_PRINT, INCOMPATIBLE, LEGACY_LOCAL, PRECISION, REPAIR_POLICY, STANDARD, compatible, is_cloud_delivery, legacy_local,
+    stage_list, stage_spec, uses_regional_repair,
+)
+from .repair import repair_job_asset
 
 
 JOB_PATH = re.compile(r'/api/jobs/([a-f0-9]{32})(?:/(retry|mark|clone|print|live|bundle|preview(?:-model)?/[a-z]+|artifacts/[^/]+))?')
@@ -35,18 +40,11 @@ CLOUD_PROVIDERS = {
     'tokenhub': {'label': '腾讯 TokenHub', 'endpoint': 'https://tokenhub.tencentmaas.com/v1'},
     'tripo': {'label': 'Tripo', 'endpoint': 'https://openapi.tripo3d.com/v3'},
     'meshy': {'label': 'Meshy', 'endpoint': 'https://api.meshy.ai/openapi/v1'},
+    'fal': {'label': 'fal', 'endpoint': 'https://queue.fal.run'},
     'tencent': {'label': '腾讯混元', 'endpoint': 'ai3d.tencentcloudapi.com'},
 }
-CLOUD_OPTIONS = (
-    {'id': 'hy-3d-3.0', 'provider': 'tokenhub', 'label': 'HY-3D 3.0 单图', 'max_views': 1},
-    {'id': 'hy-3d-3.1', 'provider': 'tokenhub', 'label': 'HY-3D 3.1 单图', 'max_views': 1},
-    {'id': TOKENHUB_MULTIVIEW, 'provider': 'tokenhub', 'label': 'HY-3D 3.1 原生多视角',
-     'max_views': 4, 'side_urls': True},
-    *({'id': model, 'provider': provider, 'label': 'Tripo H3.1 高精度白模' if provider == 'tripo' else 'Meshy 7.1 Ultra 2K',
-       'max_views': 4, 'local_planning': True,
-       'cost': '预计 40 Tripo 积分（约 ¥2.80）' if provider == 'tripo' else '预计 25 Meshy 积分'}
-      for model, provider in FILE_CLOUD_MODELS.items()),
-)
+CLOUD_DIGITAL_DRAFT = {'mode': 'cloud_api', 'kind': 'figurine', 'pipeline': 'asset',
+                       'delivery': 'digital', 'bind_rig': True, 'material_mode': 'reference'}
 
 
 def mutation_operation(body, route):
@@ -82,32 +80,50 @@ def summary_parameters(query):
         raise ApiError('无效的任务列表查询条件。', 'invalid_query') from None
 
 
-def job_actions(job, settings):
+def job_actions(job, settings, directory, revision):
     actions = []
     request, models, details = job['request'], job['models'], job['details']
     migration = job.get('migration', {})
     held = migration.get('held')
     warnings = migration.get('warnings')
+    if legacy_local(request) and job['status'] not in FINAL_STATES:
+        return [{'id': 'clone_local'}] if not warnings and 'front' in request.get('source_views', {}) else []
     failed = job['status'] in ('blocked', 'failed')
-    if held and not warnings or failed and not held:
+    regional_blocked = failed and job['stage'] == 'repair' and uses_regional_repair(request)
+    feedback = details.get('repair_feedback', {}) if regional_blocked else {}
+    can_retry = feedback.get('policy') != REPAIR_POLICY or feedback.get('can_continue')
+    if (held and not warnings or failed and not held) and can_retry:
         paid = bool(details.get('paid_confirmation_required'))
-        actions.append({'id': 'retry', 'confirmation': 'paid' if paid else 'import' if held else None})
-    if warnings:
+        retry = {'id': 'retry', 'confirmation': 'paid' if paid else 'import' if held else None}
+        if request['mode'] == 'cloud_api':
+            provider = cloud_geometry_provider(models)
+            needs_submission = request['kind'] == 'figurine' and not (
+                details.get((provider or 'tencent') + '_attempt', {}).get('job_id') or
+                complete_glb(directory / GLB_NAME) or file_size(directory / QUAD_FBX))
+            if paid or needs_submission or request['kind'] == 'dimension' and not file_size(directory / 'plan.json'):
+                retry['cloud'] = outbound_route(request, models, revision)
+        actions.append(retry)
+    if warnings or regional_blocked:
         return actions
     if failed and not held and request.get('pipeline') == 'asset' and request['mode'] == 'local' and (
-            models.get('local_model') in (LOCAL_STANDARD, LOCAL_TURBO)):
+            models.get('local_model') in PRECISION_MODELS):
         actions.append({'id': 'clone_local'})
     sources = request.get('source_views', {})
     views = request.get('cloud_views') or ()
     if failed and job['stage'] == 'geometry' and request['mode'] == 'cloud_api' and request['kind'] == 'figurine' and (
             settings.tokenhub_key and not models.get('tokenhub_model') and not models.keys() & FILE_MODEL_FIELDS
             and set(sources) == {'front'}):
-        actions.append({'id': 'clone_tokenhub'})
+        route = outbound_route(request, settings.models('cloud_api', 'figurine'), revision)
+        actions.append({'id': 'clone_tokenhub', 'cloud': route})
     if request.get('pipeline') == 'asset' and request['kind'] == 'figurine' and 'front' in sources and set(views) <= sources.keys():
         for model, provider in FILE_CLOUD_MODELS.items():
-            if getattr(settings, provider + '_key') and not models.get(provider + '_model'):
-                actions.append({'id': 'clone_compare', 'model': model})
-    actions.append({'id': 'clone_other'})
+            if getattr(settings, provider + '_key') and model != request.get('cloud_model'):
+                route = outbound_route({**request, 'cloud_model': model}, settings.models('cloud_api', 'figurine', model), revision)
+                actions.append({'id': 'clone_compare', 'model': model, 'cloud': route})
+    other = {'id': 'clone_other'}
+    if request['mode'] == 'local':
+        other['cloud'] = outbound_route(request, settings.models('cloud_api', request['kind']), revision)
+    actions.append(other)
     return actions
 
 
@@ -135,7 +151,7 @@ def quality_report(job, directory):
         'border_views': [view for view, info in references.get('views', {}).items() if info.get('touches_border')],
         'refinement': {key: refine.get(key) for key in ('applied', 'reason')} if refine else None,
         'repair': {key: repair.get(key) for key in ('dimensions_mm', 'target_mm', 'deviation_mm', 'tolerance_mm',
-                                                    'nonmanifold_edges', 'passed', 'bore')} if repair else None,
+                                                    'nonmanifold_edges', 'passed', 'bore', 'repair_rounds')} if repair else None,
         'readback': {name: {key: item.get(key) for key in ('passed', 'dimensions_mm', 'deviation_mm', 'bore')}
                      for name, item in files.items()},
     }
@@ -164,14 +180,32 @@ def job_asset(directory, job, action):
 
 
 def cloud_geometry_provider(models):
-    for provider in (*FILE_CLOUD_MODELS.values(), 'tokenhub', 'tencent'):
+    for provider in (*FILE_PROVIDERS, 'tokenhub', 'tencent'):
         if provider + '_model' in models:
             return provider
     return None
 
 
+def outbound_route(request, models, revision):
+    provider = cloud_geometry_provider(models) if request['kind'] == 'figurine' else None
+    planner = 'ollama' if models.keys() & FILE_MODEL_FIELDS else 'dashscope'
+    model = CLOUD_MODELS.get(request.get('cloud_model') or models.get((provider or '') + '_model'), {})
+    return {'provider': provider, 'planner': planner, 'revision': revision,
+            'label': models.get('geometry'), 'cost': model.get('cost')}
+
+
 def check_confirmed_provider(body, provider):
     if 'confirmed_provider' in body and body['confirmed_provider'] != provider:
+        raise ApiError('云端模型设置已更新，请核对发送内容和费用后重新确认。', 'settings_mismatch')
+
+
+def check_cloud_confirmation(body, request, models, revision):
+    check_confirmed_provider(body, cloud_geometry_provider(models) if request['kind'] == 'figurine' else None)
+    if request['mode'] != 'cloud_api':
+        return
+    planner = 'ollama' if models.keys() & FILE_MODEL_FIELDS else 'dashscope'
+    if ('confirmed_planner' in body and body['confirmed_planner'] != planner or
+            'confirmed_settings_revision' in body and body['confirmed_settings_revision'] != revision):
         raise ApiError('云端模型设置已更新，请核对发送内容和费用后重新确认。', 'settings_mismatch')
 
 
@@ -185,6 +219,9 @@ class Workbench:
     def current_settings(self):
         return self.cloud.effective() if self.cloud else self.settings
 
+    def settings_with_revision(self):
+        return self.cloud.effective_with_revision() if self.cloud else (self.settings, None)
+
     def view(self, job, *, related=False):
         directory = self.store.directory(job['id'])
         if not compatible(job['request']):
@@ -192,8 +229,12 @@ class Workbench:
         job['workflow'] = stage_list(stage_spec(job['request']))
         job['artifacts'] = available_artifacts(directory, job)
         job['bundle_available'] = can_bundle(job, job['artifacts'])
+        job['repair_source'] = repair_job_asset(job, job['artifacts'])
+        if legacy_local(job['request']) and job['status'] not in FINAL_STATES:
+            job.update(display_status='blocked', execution_warning=LEGACY_LOCAL)
         if related:
-            job['actions'] = job_actions(job, self.current_settings())
+            settings, revision = self.settings_with_revision()
+            job['actions'] = job_actions(job, settings, directory, revision)
             job['precision_report'] = quality_report(job, directory)
             paired = self.store.related(job)
             if paired and compatible(paired['request']):
@@ -217,12 +258,30 @@ class Workbench:
             if operation:
                 return {'job_id': store.operation(operation[1])}, 200
             if route == '/api/config':
-                settings = self.current_settings()
-                return {**settings.public(), 'cloud_catalog': {
-                    'providers': CLOUD_PROVIDERS, 'models': CLOUD_OPTIONS,
+                settings, revision = self.settings_with_revision()
+                credentials = {
+                    'dashscope': settings.ali_key,
+                    'tokenhub': settings.tokenhub_key,
+                    'tripo': settings.tripo_key,
+                    'meshy': settings.meshy_key,
+                    'fal': settings.fal_key,
+                    'tencent': settings.tencent_id and settings.tencent_key,
+                }
+                providers = {name: {**provider, 'configured': bool(credentials[name])}
+                             for name, provider in CLOUD_PROVIDERS.items()}
+                models = []
+                for option in CLOUD_OPTIONS:
+                    local_planning = option['id'] in FILE_CLOUD_MODELS
+                    configured = (providers[option['provider']]['configured']
+                                  and (local_planning or providers['dashscope']['configured']))
+                    models.append({**option, 'local_planning': local_planning, 'configured': configured})
+                return {**settings.public(), 'cloud_settings_revision': revision, 'cloud_catalog': {
+                    'providers': providers, 'models': models,
                     'default_provider': 'tokenhub' if settings.tokenhub_key else 'tencent',
                     'default_model': settings.tokenhub_model if settings.tokenhub_key else settings.tencent_model,
-                }, 'workflows': {'standard': stage_list(STANDARD), 'precision': stage_list(PRECISION)}}, 200
+                }, 'workflows': {'standard': stage_list(STANDARD), 'precision': stage_list(PRECISION),
+                                 'cloud_print': stage_list(CLOUD_PRINT),
+                                 'cloud_digital': stage_list(stage_spec(CLOUD_DIGITAL_DRAFT))}}, 200
             if route == LOCAL_MODELS_PATH:
                 return self.local_models.status(self.current_settings()), 200
             if route == CLOUD_SETTINGS_PATH and cloud:
@@ -274,22 +333,25 @@ class Workbench:
             return action(body.get('provider'), body.get('values')), 200
         if route == '/api/jobs':
             request, images = parse_request(body)
-            current = self.current_settings()
+            current, revision = self.settings_with_revision()
             models = current.models(request['mode'], request['kind'], request.get('cloud_model'),
                                     local_model=request.get('local_model'))
-            check_confirmed_provider(body, cloud_geometry_provider(models))
+            check_cloud_confirmation(body, request, models, revision)
             local_model = models.get('local_model')
             if local_model:
                 self.local_models.check_queue(current, local_model)
                 request['local_model'] = local_model
-            workflow = current.workflow(request['source_views'], local_model) if local_model and not is_precision(request) else None
-            return self.view(store.create(request, models, images, workflow,
+            return self.view(store.create(request, models, images,
                                                    cloud_views=body.get('cloud_views'), operation=operation)), 201
         if match and match[2] in ('retry', 'mark', 'print', 'clone') and not compatible(store.get(match[1])['request']):
             raise RouteError(INCOMPATIBLE, 409, 'incompatible_task')
         if match and match[2] == 'retry':
             job = store.get(match[1])
-            self.local_models.check_queue(self.current_settings(), job['models'].get('local_model'))
+            if legacy_local(job['request']):
+                raise RouteError(LEGACY_LOCAL, 409, 'incompatible_task')
+            current, revision = self.settings_with_revision()
+            check_cloud_confirmation(body, job['request'], job['models'], revision)
+            self.local_models.check_queue(current, job['models'].get('local_model'))
             return self.view(store.retry(match[1], body.get('confirm_paid') is True,
                                          activate_import=body.get('activate_import') is True,
                                          cloud_confirmed=body.get('cloud_confirmed') is True, operation=operation)), 200
@@ -302,14 +364,16 @@ class Workbench:
             if original.get('migration', {}).get('warnings'):
                 raise ValueError('此导入记录有缺失或校验失败的文件，请先查看迁移报告。')
             original_mode = original['request']['mode']
-            current = self.current_settings()
+            current, revision = self.settings_with_revision()
             tokenhub = body.get('use_tokenhub') is True
             same_local = body.get('same_local') is True
             cloud_model = body.get('cloud_model')
             local_model = original['models'].get('local_model') if same_local else None
-            if same_local and (original_mode != 'local' or original['request'].get('pipeline') != 'asset'
-                               or local_model not in (LOCAL_STANDARD, LOCAL_TURBO) or cloud_model or tokenhub):
-                raise ValueError('本地重新生成需要一条混元手办任务。')
+            if same_local and (original_mode != 'local' or original['request']['kind'] != 'figurine'
+                               or cloud_model or tokenhub):
+                raise ValueError('按高精度重新创建需要一条本地手办任务。')
+            if local_model not in PRECISION_MODELS:
+                local_model = None
             if cloud_model is not None and (not isinstance(cloud_model, str)
                                             or cloud_model not in FILE_CLOUD_MODELS or tokenhub):
                 raise ValueError('请选择有效的对照模型。')
@@ -318,7 +382,7 @@ class Workbench:
                 task = original['request']
                 sources = task['source_views']
                 if (task.get('pipeline') != 'asset' or task['kind'] != 'figurine'
-                        or provider + '_model' in original['models'] or 'front' not in sources
+                        or cloud_model == task.get('cloud_model') or 'front' not in sources
                         or set(task.get('cloud_views', ())) - sources.keys()):
                     raise ValueError('{} 对照任务需要保存完整本地参考图的手办案例。'.format(provider.title()))
             if tokenhub and (not current.tokenhub_key or original_mode != 'cloud_api'
@@ -333,29 +397,39 @@ class Workbench:
             if not same_local:
                 request.pop('quality_preset', None)
                 request.pop('delivery', None)
+                request.pop('material_mode', None)
+                request.pop('bind_rig', None)
             if cloud_model:
                 request['cloud_model'] = cloud_model
+            if mode == 'cloud_api' and is_cloud_delivery(original['request']):
+                original_request = original['request']
+                delivery = {name: original_request[name] for name in ('delivery', 'material_mode', 'bind_rig')
+                            if name in original_request}
+                if delivery.get('material_mode') == 'original' and not CLOUD_MODELS.get(cloud_model, {}).get('source_material'):
+                    delivery['material_mode'] = 'geometry'
+                request.update(parse_cloud_delivery(delivery, cloud_model))
             if request['mode'] == 'cloud_api' and body.get('cloud_confirmed') is not True:
                 raise ValueError('开始云端任务前请确认发送内容和可能产生的费用。')
             models = current.models(request['mode'], request['kind'], cloud_model, local_model=local_model)
             provider = cloud_geometry_provider(models)
-            check_confirmed_provider(body, provider)
+            check_cloud_confirmation(body, request, models, revision)
             directory = store.directory(match[1])
             validate_snapshot(directory, original)
-            if provider == 'tokenhub':
+            if mode == 'local' and request['kind'] == 'figurine':
+                request.update(pipeline='asset', quality_preset='precision', delivery=request.get('delivery', 'print'))
+                request.setdefault('height_mm', request.get('height_mm_including_base'))
+                request.setdefault('tolerance_mm', 0.15)
+            if provider == 'tokenhub' or CLOUD_MODELS.get(cloud_model, {}).get('max_views') == 1:
                 request['source_views'] = {'front': request['source_views']['front']}
             local_model = models.get('local_model')
             if local_model:
                 self.local_models.check_queue(current, local_model)
                 request['local_model'] = local_model
-            if local_model == LOCAL_TRIPOSR:
-                request['source_views'] = {'front': request['source_views']['front']}
-            workflow = current.workflow(request['source_views'], local_model) if local_model and not is_precision(request) else None
             images = {}
             for view, path in request['source_views'].items():
                 image = (directory / path).resolve()
                 if directory.resolve() not in image.parents:
                     raise ValueError('参考图路径超出任务目录。')
                 images[view] = (image.suffix[1:], image.read_bytes())
-            return self.view(store.create(request, models, images, workflow, source_job=match[1], operation=operation)), 201
+            return self.view(store.create(request, models, images, source_job=match[1], operation=operation)), 201
         raise RouteError('页面不存在。', 404)

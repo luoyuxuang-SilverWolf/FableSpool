@@ -2,11 +2,12 @@ import hashlib
 import json
 import shutil
 
-from .recipes import is_precision
+from .recipes import is_cloud_delivery, is_precision, is_print_delivery
 
 
 SCHEMA_VERSION = 1
 GLB_NAME = 'raw.glb'
+QUAD_FBX = 'raw.fbx'
 CLOUD_VIEWS_FILE = '.pipeline/tokenhub-views.json'
 MANIFEST = 'artifacts.json'
 EXPORT_ROLES = {
@@ -77,8 +78,11 @@ def validate_snapshot(directory, job):
 
 def required_outputs(request):
     if request.get('pipeline') == 'asset':
-        if is_precision(request) and request.get('delivery') == 'print':
+        if is_print_delivery(request):
             return ('preview.glb', 'model.stl', 'quality.json', 'front.png', 'left.png', 'back.png')
+        if is_cloud_delivery(request):
+            names = ('asset.glb', 'model.blend', 'quality.json', 'front.png', 'left.png', 'back.png')
+            return names + ('texture.png',) if request.get('material_mode') == 'reference' else names
         names = ('asset.glb', 'model.blend', 'model.stl', 'texture.png', 'quality.json', 'front.png', 'left.png', 'back.png')
         return names + ('part.FCStd', 'part.step') if request['kind'] == 'dimension' else names
     if request['kind'] == 'dimension':
@@ -107,7 +111,12 @@ def delivery_checks(directory, job):
     value = json.loads(manifest.read_text(encoding='utf-8'))
     if value.get('schema_version') != SCHEMA_VERSION or value.get('job_id') != job['id']:
         raise ValueError('资产清单与当前任务不一致。')
-    return {entry['name']: (entry['bytes'], entry.get('sha256')) for entry in value['outputs']}
+    checks = {entry['name']: (entry['bytes'], entry.get('sha256')) for entry in value['outputs']}
+    for name in (GLB_NAME, QUAD_FBX):
+        digest = value.get('input_sha256', {}).get(name)
+        if digest:
+            checks[name] = (file_size(directory / name), digest)
+    return checks
 
 
 def copy_verified(source, destination, expected, name):
@@ -129,6 +138,8 @@ def available_artifacts(directory, job):
     files = [name for name in ('task.json', 'plan.json') if file_size(directory / name)]
     if complete_glb(directory / GLB_NAME):
         files.append(GLB_NAME)
+    if file_size(directory / QUAD_FBX):
+        files.append(QUAD_FBX)
     if (directory / MANIFEST).exists():
         outputs = committed_outputs(directory, job)
         if outputs:
@@ -158,7 +169,7 @@ def publish_outputs(directory, staging, job):
     for name in names:
         (staging / name).replace(directory / name)
     provenance = {}
-    for name in (GLB_NAME, '.pipeline/cad/part.stl', '.pipeline/repair.blend'):
+    for name in (GLB_NAME, QUAD_FBX, '.pipeline/cad/part.stl', '.pipeline/repair.blend'):
         path = directory / name
         if file_size(path):
             provenance[name] = file_digest(path)

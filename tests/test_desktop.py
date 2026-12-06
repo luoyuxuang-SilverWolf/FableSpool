@@ -25,7 +25,7 @@ class DesktopWorkspaceTest(unittest.TestCase):
         stage = self.root / 'stage'
         stage.mkdir()
         for name in required_outputs(request):
-            (stage / name).write_bytes(GLB if name == 'asset.glb' else b'fixture')
+            (stage / name).write_bytes(GLB if name == 'preview.glb' else b'fixture')
         publish_outputs(self.source, stage, self.job)
         self.store.update(self.job['id'], 'completed', 'output', {})
 
@@ -34,20 +34,20 @@ class DesktopWorkspaceTest(unittest.TestCase):
         self.assertEqual([job['id'] for job in self.workspace.select_source(self.store.root)['jobs']], [identifier])
         imported = self.workspace.import_job(identifier)
         model = Path(imported['model_path'])
-        self.assertNotEqual(model, self.source / 'asset.glb')
+        self.assertNotEqual(model, self.source / 'preview.glb')
         self.assertEqual(model.read_bytes(), GLB)
         self.assertEqual(self.workspace.import_job(identifier), imported)
         self.assertEqual(self.workspace.status()['imports'], [imported])
-        (self.source / 'asset.glb').unlink()
+        (self.source / 'preview.glb').unlink()
         output = self.root / 'saved.zip'
         self.workspace.save_bundle(identifier, str(output))
         with ZipFile(output) as archive:
             self.assertEqual(set(archive.namelist()), set(imported['files']))
-            self.assertEqual(archive.read('asset.glb'), GLB)
+            self.assertEqual(archive.read('preview.glb'), GLB)
 
     def test_hash_mismatch_does_not_publish_an_import(self):
         self.workspace.select_source(self.store.root)
-        (self.source / 'model.blend').write_bytes(b'altered')
+        (self.source / 'model.stl').write_bytes(b'altered')
         with self.assertRaisesRegex(ValueError, '校验失败'):
             self.workspace.import_job(self.job['id'])
         self.assertEqual(self.workspace.status()['imports'], [])

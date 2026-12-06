@@ -1,34 +1,32 @@
-# FableSpool
+# FableSpool v0.3.1
 
 FableSpool 是一款 Windows 桌面客户端，用于 AI 3D 模型生成和 3D 打印前的网格检测与修复。左上角可切换「生成」和「修复」。两个工作台可以独立使用，也可以把已完成的生成任务一键送修。
 
 ## 使用流程
 
 1. **生成模型。** 选择本地或 API 模式，从参考图生成手办，也可按参数创建尺寸件。任务完成后可保存资产 ZIP，或点击「送去修复」。
-2. **检测与修复。** 接收送修模型，或导入本机的 STL、OBJ、GLB、3MF。工作台保留原件，提供网格、尺寸、薄壁和悬垂检查。半自动模式由用户复核并采用候选。全自动模式在达到采用条件后保存结果。
+2. **检测与修复。** 接收送修模型，或导入本机的 STL、OBJ、GLB、3MF。导入后可直接预览原件，再运行网格、尺寸、薄壁和悬垂检查。半自动模式由用户复核并采用候选。全自动模式在达到采用条件后保存结果。
 3. **导出到切片软件。** 核对 Bambu Lab A1 的成型空间和摆放建议，再从已采用版导出 STL、多部件 3MF 或分件 ZIP。可另存包含原件、报告和文件校验值的项目备份。用户在 Bambu Studio 或其他切片软件中完成切片和打印。
 
 修复工作台开始前显示「参数」，运行时自动切到「实时日志」，处理结束后在「资产」中显示候选复核或已采用结果。模型视窗下方按引擎实际阶段显示进度，执行失败时会标出阶段和原因。 [开发与验收文档](<docs/FableSpool 生成与 3D 打印修复工作台开发文档 2026-11-29.md>)
 
 ## Windows 安装与开发
 
-**0.2.7 Windows x64 预览版**的安装包为 `FableSpool_0.2.7_x64-setup.exe`，当前附在私有仓库的 Release 草稿中。安装向导支持自定义目录。安装后可在「设置 → 存储与迁移」重新定位 Blender 等本机工具，并在「运行环境」检查配置。 [0.2.7 Release 草稿](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/tag/untagged-d358bb7bc733d4d389d2) · [Windows 安装与构建说明](desktop/README.md)
+从 GitHub Releases 下载 Windows x64 安装包。v0.3.0 及更早的用户需进行一次手动覆盖安装。之后可在「设置 → 关于与更新」查看 GitHub 最新稳定版，点击「开始更新」下载并原位安装。 [下载 Windows 安装包](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases) · [Windows 安装与构建说明](desktop/README.md)
 
-安装版将任务和设置保存在 `%LOCALAPPDATA%\app.fablespool.desktop`。开发时双击项目根目录的 `Start FableSpool.cmd` 打开工作台，修改源码后用 `build` 参数重建。开发版的任务和设置保存在 `data/desktop`，本机工具与权重可放在 `data/tools`。 [Windows 开发说明](desktop/README.md#本机开发)
-
-### 浏览器开发入口
-
-在项目根目录运行以下命令。Web 端共用工具与权重，任务和日志写入独立的 `data/web-dev`。
+在项目根目录双击 `Start FableSpool.cmd` 启动开发版，也可在 PowerShell 中运行以下命令。
 
 ```powershell
-& ".\Start FableSpool.cmd" web
+& ".\Start FableSpool.cmd"
+& ".\Start FableSpool.cmd" build
+& ".\Start FableSpool.cmd" check
 ```
 
-服务监听 `127.0.0.1:7410`，面板本身使用 Python 3.8+ 标准库。`--port` 可指定其他端口，`--data` 可指定单独的数据目录。本机模式准备好依赖和模型后可断网执行。
+`build` 重建调试版，`check` 显示项目、桌面工作区和工具路径。开发版数据保存在 `data/desktop`，工具与权重放在 `data/tools`。安装版数据保存在 `%LOCALAPPDATA%\app.fablespool.desktop`。本机模式准备好依赖和模型后可断网执行。 [Windows 开发说明](desktop/README.md#本机开发)
 
-在主页填写质量要求、尺寸和公差，上传参考图后点击「开始任务」。角色需要正面参考图，可补充侧面和背面。长宽可选，留空的轴随模型比例缩放。尺寸件要求长宽高，参考图可选。Agent 依次执行规划、几何生成、自动组装、骨骼绑定、几何与 UV 修复、纹理生成、资产输出。
+在「生成」中填写质量要求、尺寸和公差，选好参考图后点击「开始任务」。手办需要正面参考图，可按模型支持的视角补充侧面和背面。长宽可选，留空的轴随模型比例缩放。尺寸件要求长宽高，参考图可选。
 
-Web 开发入口的「拓展功能」保留旧版打印配置和验收记录。新版「修复」工作台通过 Windows 桌面客户端使用。
+首次运行时，在「设置 → 内置工具」选择 `tools` 目录并检测环境。检测结果会提供路径修复、服务启动、权重下载和官方安装指引。 [各设置页的用途](desktop/README.md#设置)
 
 ## 验收状态
 
@@ -36,17 +34,16 @@ Bambu Lab A1 是目前的打印验收机型。导出的 STL 和双部件 3MF 已
 
 ## 本地模型服务
 
-本地模式使用 Ollama 的 `qwen2.5:3b` 规划。新建手办任务时选择几何模型。
+本地模式使用 Ollama 的 `qwen2.5:3b` 规划。所有新建本地手办都走高精度流程，可选以下两种几何模型。
 
 | 模型 | 参考图 | 运行工具 |
 | --- | --- | --- |
 | Hunyuan3D-2mv Turbo（默认） | 正面必填，最多四个视角 | ComfyUI，20 步采样 |
 | Hunyuan3D-2mv 标准版 | 正面必填，最多四个视角 | ComfyUI，50 步采样 |
-| TripoSR | 一张正面图 | 独立 Python 和 PyTorch 环境 |
 
-工作台保存任务选定的模型和 ComfyUI 工作流。使用「设置 → 模型 → 本地模型」下载或删除权重，再用「运行环境」核对当前选择。「设置 → 模型 → API 服务」管理云端凭据。
+工作台保存任务选定的模型和 ComfyUI 工作流。使用「设置 → 本地模型」下载或删除权重，再用「设置 → 内置工具」检查环境。
 
-默认按 Hugging Face、魔搭 ModelScope、HF‑Mirror 的顺序尝试主权重，也可以手动选择来源。下载可暂停，关闭后可继续。完整文件通过 SHA‑256 校验后进入工具目录。TripoSR 的配置沿用实测版本，U²‑Net 从 GitHub 下载。权重下载后，按本节说明配置 TripoSR 的独立运行环境。
+默认按 Hugging Face、魔搭 ModelScope、HF‑Mirror 的顺序尝试主权重，也可以手动选择来源。下载可暂停，关闭后可继续。完整文件通过 SHA‑256 校验后进入工具目录。旧标准精度任务的记录、日志和产物可继续查看，未完成的任务可以按高精度重新创建。
 
 删除前会显示文件清单与预计释放的空间。有排队或正在运行的任务使用该模型时，请等任务结束。模型由文件链接共享时，其他链接仍占用这些磁盘数据。
 
@@ -54,45 +51,41 @@ Bambu Lab A1 是目前的打印验收机型。导出的 STL 和双部件 3MF 已
 - 将 ComfyUI Windows NVIDIA 便携版解压到 `data/tools/`，保留发行包的 `ComfyUI_windows_portable/` 目录。把 Turbo 或标准版权重放入其中的 `ComfyUI/models/checkpoints/`。文件名分别为 `hunyuan3d-dit-v2-mv-turbo_fp16.safetensors` 和 `hunyuan3d-dit-v2-mv_fp16.safetensors`。工作台启用低显存模式，服务仅监听本机。 [ComfyUI 便携安装](https://docs.comfy.org/installation/comfyui_portable_windows) · [混元检查点文件](https://huggingface.co/Comfy-Org/Hunyuan-3D-2.0/tree/main/split_files)
 - Blender 使用 4.3 或更新版本。本机安装在 `data/tools/blender-4.5.16-windows-x64/` 的便携版可自动识别。尺寸件还需要 FreeCAD，当前宏支持矩形件和可选的中心通孔。
 
-已有本机服务时，工作台沿用它们。默认端口为 Ollama `11434`、ComfyUI `8188`。可用 `FABLE_OLLAMA_URL`、`FABLE_COMFY_URL` 改用其他回环地址。若要使用自己的 ComfyUI 图，在同一个 PowerShell 会话中配置 API JSON 路径。参考图入口用 `FABLE_FRONT`、`FABLE_LEFT`、`FABLE_BACK`、`FABLE_RIGHT` 作为 `inputs.image` 的占位符，按该模板需要提交参考图，导出节点保存 GLB。
+已有本机服务时，工作台沿用配置的回环地址。桌面版默认端口为 Ollama `11434` 和 ComfyUI `18188`。可用 `FABLE_OLLAMA_URL`、`FABLE_COMFY_URL` 改用其他回环地址。
 
 ```powershell
-$env:FABLE_COMFY_WORKFLOW = 'C:\path\to\comfy-api.json'
 $env:FABLE_BLENDER = 'C:\path\to\blender.exe'
 $env:FABLE_FREECAD = 'C:\path\to\FreeCAD.exe'
-python -m fablespool.server --open
+& ".\Start FableSpool.cmd"
 ```
 
-`FABLE_OLLAMA_MODEL` 可指定规划模型。`FABLE_COMFY_MODEL` 用于标记自定义工作流采用的几何模型。`nvidia-smi` 可用时，记录本地几何阶段的采样峰值显存和耗时。
+`FABLE_OLLAMA_MODEL` 可指定规划模型。`nvidia-smi` 可用时，记录本地几何阶段的采样峰值显存和耗时。
 
-工作台右侧的「检查环境」按草稿的模式和任务类型检查依赖。它可区分本机服务不可达、模型或 SDK 缺失、工作流配置错误，以及 Blender 或 FreeCAD 无法启动。云端连接测试位于右上角「设置」。 [Ollama 模型清单接口](https://docs.ollama.com/api/tags) · [ComfyUI 状态接口](https://docs.comfy.org/development/comfyui-server/comms_routes)
-
-### TripoSR 本地运行环境
-
-将 [TripoSR 源码](https://github.com/VAST-AI-Research/TripoSR/tree/107cefdc244c39106fa830359024f6a2f1c78871) 放到所选工具目录下的 `TripoSR`，或在启动前将 `FABLE_TRIPOSR_HOME` 指向独立安装。本轮使用 Python 3.13 和 CUDA 版 PyTorch 验证。网格提取可使用已安装的 `torchmcubes` 或 `scikit-image`。
-
-    tools/TripoSR/
-      run.py
-      tsr/
-      .venv/Scripts/python.exe
-      weights/config.yaml
-      weights/model.ckpt
-      weights/dino-config.json
-      weights/u2net.onnx
-
-在 TripoSR 目录中，用同一个 Python 环境安装运行依赖。如使用 `scikit-image`，保留下面命令中的依赖即可。
-
-    .\.venv\Scripts\python.exe -m pip install omegaconf==2.3.0 Pillow einops transformers==4.49.0 "trimesh>=4.7,<5" "rembg[cpu]" "imageio[ffmpeg]" xatlas moderngl scikit-image
-
-`config.yaml` 和 `model.ckpt` 来自 [TripoSR 模型仓库](https://huggingface.co/stabilityai/TripoSR/tree/main)，`dino-config.json` 是重命名后的 [DINO ViT-B/16 配置](https://huggingface.co/facebook/dino-vitb16/blob/main/config.json)，`u2net.onnx` 来自 [rembg 权重发布页](https://github.com/danielgatis/rembg/releases/tag/v0.0.0)。客户端从本地读取权重，生成的 GLB 继续进入定尺、修复和导出。推理失败时可在该任务目录的 `.pipeline/triposr.log` 查看运行详情。
+「设置 → 内置工具」的「检测环境」按选定的模式和任务类型检查依赖。它可区分本机服务不可达、模型或 SDK 缺失、工作流配置错误，以及 Blender 或 FreeCAD 无法启动。云端连接测试在「设置 → 模型服务」。 [Ollama 模型清单接口](https://docs.ollama.com/api/tags) · [ComfyUI 状态接口](https://docs.comfy.org/development/comfyui-server/comms_routes)
 
 ## 配置云端 API
 
-云端手办使用百炼规划和腾讯混元几何生成，云端尺寸件使用百炼规划和本机 FreeCAD。点击右上角「设置」，填写百炼 API Key、同地域的 Base URL 和规划模型。新开通混元生 3D 的用户可在 TokenHub 广州地域创建按量付费 API Key，授权 HY‑3D，在工作台的「腾讯 TokenHub」卡片中填写它并保存。Windows 使用当前系统账户加密保存，其他系统保留到服务退出。 [百炼接入地址](https://www.alibabacloud.com/help/en/model-studio/base-url) · [TokenHub HY‑3D 调用指南](https://cloud.tencent.com/document/product/1823/137181)
+TokenHub 和腾讯混元原接口的手办使用百炼规划，Tripo、Meshy 和 fal 的手办使用本机规划。云端尺寸件使用百炼规划和本机 FreeCAD。在「设置 → 模型服务」填写百炼 API Key、同地域的 Base URL 和规划模型。新开通混元生 3D 的用户可在 TokenHub 广州地域创建按量付费 API Key，授权 HY‑3D，再在「腾讯 TokenHub」中保存凭据。客户端使用当前 Windows 账户加密保存凭据。 [百炼接入地址](https://www.alibabacloud.com/help/en/model-studio/base-url) · [TokenHub HY‑3D 调用指南](https://cloud.tencent.com/document/product/1823/137181)
 
-每次保存生成一条配置记录。在设置里点击「保存记录」，再展开对应条目，可以查看保存时的全部字段和凭据明文。升级前的配置会显示为「已有配置」。记录与当前配置一同加密保存。
+每次保存生成一条配置记录。在「设置 → 归档」打开对应记录的「查看明文」，可查看保存时的配置值。记录与当前配置一同加密保存。
 
-连接测试查询模型列表或已有任务接口。TokenHub 使用 `hy-3d-3.1` 和目标面数 `150000` 作为默认值。新建云端手办时可按设置选择，也可指定 HY‑3D 3.0 单图、HY‑3D 3.1 单图或 HY‑3D 3.1 原生多视角。原生多视角需要一张正面文件和至少一个腾讯服务可读取的侧背图 HTTPS 地址。侧背图也可以补交对应本地文件供纹理阶段使用。带签名的链接随任务保存在本机工作目录，不进入资产 ZIP。已暂停的原接口单图手办可通过「用 TokenHub 重新生成」创建一条新任务。
+连接测试按服务商查询模型列表、任务接口或积分余额。TokenHub 使用 `hy-3d-3.1` 和目标面数 `150000` 作为默认值。新建云端手办时可选择具体模型，也可在「设置 → 默认模型」保存常用选项。
+
+| API 服务 | 可选模型 | 参考图与产物 |
+| --- | --- | --- |
+| 腾讯 TokenHub | 混元 3.0、3.1、3.6、Express | 3.6 和 Express 使用本地正面图生成白模 GLB。3.1 原生多视角可填写侧背图地址。 |
+| 腾讯 TokenHub | Rodin Gen-2.5、Hi3D 3.0 | Rodin 使用 1–5 张 HTTPS 参考图。Hi3D 可用本地单图，多视角使用 2–4 个 HTTPS 地址。两者都保存白模 GLB。 |
+| Tripo | H3.1、P2 | 支持本地单图或多图。P2 保留四边面 FBX 原件，并通过 Blender 生成工作台预览。 |
+| Meshy | 7.1 Ultra 2K、7.1 标准、6 Lite、T2.5 | T2.5 仅用正面图生成轻量网格，其他档位可再加左、右和背面本地图。 |
+| fal | TRELLIS.2 | 使用正面图生成带贴图 GLB，云端原件可在资产页单独保存。 |
+
+需要填写云端图片地址时，仍须选择对应的本地正面图供工作台使用。地址须为腾讯服务可读取的 HTTPS 图片链接，可同时补充对应本地侧背图。带签名的链接随任务保存在本机工作目录，不进入资产 ZIP。已暂停的原接口单图手办可通过「用 TokenHub 重新生成」创建一条新任务。
+
+API 手办提交前检查图片、凭据、Blender 和工作区写入。云端等待期间，本地任务可以继续。重开工作台会续查已保存的云端编号，下载和本地加工可分段恢复。云端提交结果无法确认时，工作台会提示用户核对，再决定是否重新付费生成。 [TokenHub 计费](https://cloud.tencent.com/document/product/1823/130055)
+
+新建 API 手办时可按用途交付。**打印模型**默认定尺、检查闭合与曲面、输出 STL 和灰模。完成后可一键将 STL 送到修复工作台。若保形修复或回读失败，可以将原始几何送修。
+
+**数字资产**输出 GLB 和可编辑的 Blender 文件。可选择仅几何、使用参考图贴图，或在 TRELLIS.2 上保留云端原贴图，也可以按需添加骨骼绑定。Tripo P2 的 Blender 文件从原始 FBX 加工以保留四边面，原始 FBX 和 GLB 均可单独保存。数字资产也可将 GLB 送到修复工作台。
 
 ### Tripo H3.1 多视角
 
@@ -100,7 +93,9 @@ python -m fablespool.server --open
 
 ### Meshy 多视角
 
-在「设置 → Meshy」填入 Meshy API Key 并保存。连接测试读取 API 积分余额。新建云端手办时选择「Meshy 7.1 Ultra 2K」，直接选取正面和可选的左、右、背面本地文件。工作台用本机规划，向 Meshy 提交参考图生成白模，再用 Blender 处理尺寸、网格和导出。对保存完整参考图的手办，可从运行记录选择「用 Meshy 生成对照」，复用原图与尺寸要求。Meshy 生成按 API 积分计费，下载中断可继续查询原任务。 [Meshy API Key](https://www.meshy.ai/developers/keys) · [Meshy 多图转 3D](https://docs.meshy.ai/en/api/multi-image-to-3d)
+在「设置 → 模型服务 → Meshy」填入 Meshy API Key 并保存。连接测试读取 API 积分余额。工作台用本机规划，向 Meshy 提交参考图生成白模，再用 Blender 处理尺寸、网格和导出。对保存完整参考图的手办，可从运行记录选择模型生成对照，复用原图与尺寸要求。Meshy 生成按 API 积分计费，下载中断可继续查询原任务。 [Meshy API Key](https://www.meshy.ai/developers/keys) · [Meshy 多图转 3D](https://docs.meshy.ai/en/api/multi-image-to-3d)
+
+在「设置 → 模型服务 → fal」保存 API Key 后即可使用 TRELLIS.2。连接测试只读取队列，实际生成权限由 fal 在提交时确认。 [fal API Key](https://fal.ai/dashboard/keys) · [TRELLIS.2 API](https://fal.ai/models/fal-ai/trellis-2/api)
 
 腾讯云原接口设置可展开配置，已有腾讯云任务号仍走原接口。若使用原接口且未部署腾讯官方 SDK，可在工作台使用的 Python 环境中安装。
 
@@ -114,7 +109,7 @@ python -m pip install tencentcloud-sdk-python-ai3d
 
 ## 产物和验收
 
-桌面开发版的生成任务库为 `data/desktop/production/jobs.sqlite3`。每次运行的工作流、输入和模型写在工作区的 `production/runs/<任务 ID>/`，修复项目写在 `repair/<项目 ID>/`。Web 开发入口将生成任务写入独立的 `data/web-dev`。切换工作台可以继续查看已有任务和项目。
+桌面开发版的生成任务库为 `data/desktop/production/jobs.sqlite3`。每次运行的工作流、输入和模型写在工作区的 `production/runs/<任务 ID>/`，修复项目写在 `repair/<项目 ID>/`。切换工作台可以继续查看已有任务和项目。
 
 ### 任务与产物格式
 
@@ -125,7 +120,7 @@ python -m pip install tencentcloud-sdk-python-ai3d
 
 模型生产流程按当前任务配方显示阶段与实际用时，右栏「实时日志」显示所选任务的运行记录。模型视窗可跟随进度或切换到指定阶段，首个网格生成后即可查看几何预览。
 
-模型视窗中可拖动 3D 模型旋转并用滚轮缩放。浏览器组件随项目本地提供，原始预览图可在 3D 渲染不可用时显示。 [Google model-viewer 4.4.0](https://github.com/google/model-viewer/releases/tag/v4.4.0)
+Three.js 模型视窗支持拖动旋转和滚轮缩放。生成工作台也可另存已发布的各视角渲染图与贴图。
 
 在左侧任务栏可重新打开历史任务。点击「清空案例」可清空任务表单和当前查看的案例。资产完整输出后，点击「保存模型（ZIP）」下载该任务的全部已发布文件。
 
@@ -137,6 +132,6 @@ Agent 针对可恢复错误选择修复动作，复用已完成的阶段，最�
 - `quality.json` 记录组件、骨架、实测尺寸、公差、面数、非流形边和贴图来源。当前自动处理使用刚体、胸像或人形骨架模板，贴图由已有参考视图投影生成，缺图方向使用中性色。参考图轮廓和关键结构的还原度需用实际生成样件验证。
 - 修复工作台从已采用版本导出打印用 STL 或多部件 3MF。切片复核和试印记录与对应版本关联，便于比较后续调整。
 
-使用 `python -m unittest discover -s tests -v` 运行回归测试。测试包含工作流状态恢复和付费提交保护。实际模型、云端凭据和打印硬件用于对应阶段的联调。
+使用 `python -B -m unittest discover -s tests -v` 运行回归测试。测试包含工作流状态恢复和付费提交保护。实际模型、云端凭据和打印硬件用于对应阶段的联调。
 
 可用 [四视角测试样件](tests/fixtures/reference-views/) 核对选图和发送提示。四张 PNG 来自同一个为项目制作的几何体，按 `front`、`left`、`back`、`right` 分别填入正面、左侧、背面和右侧。核对提示时保留确认项未勾选即可查看。

@@ -3,8 +3,9 @@
 import json
 from datetime import datetime, timezone
 
-from .jobs import timestamp
-from .recipes import INCOMPATIBLE, STANDARD, compatible, stage_list, stage_spec
+from .cloud_run import CLOUD_PHASES
+from .jobs import display_status, timestamp
+from .recipes import INCOMPATIBLE, LEGACY_LOCAL, STANDARD, compatible, is_cloud_delivery, legacy_local, stage_list, stage_spec
 
 
 STAGES = tuple(dict(STANDARD))
@@ -66,6 +67,7 @@ def live_state(directory, job):
     spec = stage_spec(task)
     stages = tuple(dict(spec))
     held = job.get('migration', {}).get('held')
+    status = display_status(task, job['status'], held)
     events = recent_events(directory)
     previews = []
     for stage in stages[1:-1]:
@@ -83,9 +85,31 @@ def live_state(directory, job):
         percentage = 100
     timing = details.get('timing', {})
     elapsed = timing.get('elapsed_seconds', 0)
-    if job['status'] == 'running' and timing.get('running_since') and not held:
+    if status == 'running' and timing.get('running_since'):
         elapsed += max(0, (datetime.now(timezone.utc) - datetime.fromisoformat(timing['running_since'])).total_seconds())
-    return {'status': 'import_held' if held else job['status'], 'stage': job['stage'], 'percentage': percentage,
+    cloud = details.get('cloud_run', {})
+    phase = cloud.get('phase')
+    cloud_live = {}
+    if not phase and details.get('cloud_receipt') and job['status'] in ('queued', 'running'):
+        phase = 'pending_check'
+    if phase in CLOUD_PHASES:
+        active = job['status'] in ('queued', 'running') and not held
+        as_of = datetime.now(timezone.utc) if active else datetime.fromisoformat(job['updated_at'])
+        started = cloud.get('phase_started_at') or job['created_at']
+        seconds = (as_of - datetime.fromisoformat(started)).total_seconds()
+        total = (as_of - datetime.fromisoformat(cloud.get('started_at') or started)).total_seconds()
+        local_percentage = None
+        if is_cloud_delivery(task) and phase in ('local_ready', 'processing', 'verifying'):
+            local_stages = set(stages[2:])
+            local_percentage = min(99, round((len(completed & local_stages) +
+                (fraction if job['stage'] in local_stages else 0)) * 100 / len(local_stages)))
+        cloud_live = {'cloud': {'phase': phase, 'label': CLOUD_PHASES[phase], 'progress': cloud.get('provider_progress'),
+                                'local_percentage': local_percentage,
+                                'elapsed_seconds': max(0, int(seconds)), 'total_elapsed_seconds': max(0, int(total)),
+                                'next_poll_at': cloud.get('next_poll_at')}}
+    return {'status': status, 'stage': job['stage'], 'percentage': percentage,
+            **({'message': LEGACY_LOCAL} if status == 'blocked' and legacy_local(task) else {}),
+            'updated_at': job.get('updated_at'),
             'workflow': stage_list(spec), 'completed': [stage for stage in stages if stage in completed],
             'elapsed_seconds': int(elapsed), 'events': events, 'previews': previews,
-            'recovery_count': len(details.get('recovery', []))}
+            'recovery_count': len(details.get('recovery', [])), **cloud_live}

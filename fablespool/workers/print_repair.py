@@ -2,7 +2,6 @@
 
 import json
 import math
-import struct
 import sys
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote
@@ -191,12 +190,16 @@ def import_mesh(source, unit):
                 if suffix == '.glb':
                     positions[position] = index
                 indices.append(index)
-                vertices.append((obj.matrix_world @ vertex.co) * scale)
+                vertices.append(position)
             reflected = obj.matrix_world.to_3x3().determinant() < 0
             for poly in obj.data.polygons:
                 face = tuple(poly.vertices)
                 faces.append(tuple(indices[i] for i in (face[::-1] if reflected else face)))
-            parts.append((obj.name, vertices, faces))
+            # Normalize STL units in float64 before storing the meter coordinates in Blender.
+            # Scaling a mathutils.Vector rounds the factor to float32 as well as the result.
+            world = np.asarray(obj.matrix_world, dtype=np.float64)
+            points = (np.asarray(vertices) @ world[:3, :3].T + world[:3, 3]) * scale
+            parts.append((obj.name, points.tolist(), faces))
         bpy.data.objects.remove(obj, do_unlink=True)
     return parts
 
@@ -259,8 +262,8 @@ def inspect(objects, options, *, placed=False):
     keys = ('boundary_edges', 'nonmanifold_edges', 'nonmanifold_vertices', 'inconsistent_normals', 'degenerate_faces',
             'loose_vertices', 'components', 'duplicates', 'flipped_shell', 'openings')
     topology = {key: sum(row[key] for row in findings) for key in keys}
-    # Large or severely intersecting meshes can overwhelm a single overlap query.
-    intersections = quality.self_intersections(surface) if len(surface.triangles) <= 120_000 else None
+    intersection_check = quality.inspect_intersections(parts)
+    intersections = intersection_check['pairs']
     closed = not (topology['nonmanifold_edges'] or topology['nonmanifold_vertices'])
     wall = {'reason': '壁厚采样需要闭合、方向一致且已检查自相交的网格。', 'samples': 0}
     if closed and not topology['flipped_shell'] and intersections == 0 and not topology['inconsistent_normals']:
@@ -302,7 +305,8 @@ def inspect(objects, options, *, placed=False):
     bore = check_bore(surface, options) if options['bore_mm'] and not placed else None
     return {'dimensions_mm': [round(float(d), 3) for d in dimensions],
             'fits_a1': bool((dimensions <= BUILD_MM).all()), 'triangles': len(surface.triangles),
-            **topology, 'self_intersections': intersections, 'parts': findings, 'markers': markers,
+            **topology, 'self_intersections': intersections, 'intersection_check': intersection_check,
+            'parts': findings, 'markers': markers,
             'wall': wall, 'orientation': {'current': choices[0], 'suggested': best, 'choices': choices},
             'measurements': measurements, 'bore': bore}, parts
 
@@ -383,8 +387,8 @@ def repair(obj, options, original):
         mesh.from_mesh(obj.data)
         if 'cleanup' in steps:
             count = len(mesh.verts)
-            # Remove duplicates explicitly before welding, which can also drop redundant faces.
-            mesh.verts.index_update()
+            bmesh.ops.remove_doubles(mesh, verts=list(mesh.verts), dist=quality.SEAM_WELD_M)
+            outcome['merged_vertices'] = count - len(mesh.verts)
             unique = set()
             duplicates = []
             for face in mesh.faces:
@@ -394,8 +398,6 @@ def repair(obj, options, original):
                 unique.add(key)
             if duplicates:
                 bmesh.ops.delete(mesh, geom=duplicates, context='FACES_ONLY')
-            bmesh.ops.remove_doubles(mesh, verts=list(mesh.verts), dist=.000001)
-            outcome['merged_vertices'] = count - len(mesh.verts)
             outcome['removed_faces'] = len(duplicates)
             loose = [vertex for vertex in mesh.verts if not vertex.link_faces]
             if loose:
@@ -422,17 +424,35 @@ def repair(obj, options, original):
         obj.data.update()
     finally:
         mesh.free()
-    if 'remesh' in steps and not options['bore_mm'] and (original['self_intersections'] or quality.topology(obj)['nonmanifold_edges']):
-        voxel = options['voxel_mm'] / 1000
-        dimensions = np.array([*obj.dimensions])
-        if float(np.max(dimensions) / voxel) > 600 or float(np.prod(np.maximum(dimensions / voxel, 1))) > 60_000_000:
-            raise ValueError('体素重建范围过大，请增大体素尺寸或先分件。')
-        select_objects([obj])
-        obj.data.remesh_voxel_size = voxel
-        if 'FINISHED' not in bpy.ops.object.voxel_remesh() or not obj.data.polygons:
-            raise ValueError('体素重建未生成有效网格。请减小体素尺寸。')
-        outcome['remeshed'] = True
+    local = None
+    found = original['intersection_check']['by_part'][obj.name]
+    if found and 'intersections' in steps and not options['bore_mm']:
+        height_mm = options['height_mm'] or original['dimensions_mm'][2]
+        max_shift = min(.00015, height_mm * .0000015, options['max_drift_mm'] / 1000)
+        local = quality.separate_local_intersections(obj, quality.capture([obj])[obj.name], max_shift)
+        if local:
+            outcome['local_intersections'] = local
+    if 'remesh' in steps and not options['bore_mm']:
+        topology = quality.topology(obj)
+        scan_complete = original['intersection_check']['status'] != 'incomplete'
+        structural = (not topology['boundary_edges'] and
+                      (topology['nonmanifold_edges'] or topology['nonmanifold_vertices']))
+        remaining = found and not local
+        if scan_complete and ((structural and not remaining) or (remaining and options['mode'] == 'manual')):
+            remesh(obj, options)
+            outcome['remeshed'] = True
     return outcome, openings
+
+
+def remesh(obj, options):
+    voxel = options['voxel_mm'] / 1000
+    dimensions = np.array([*obj.dimensions])
+    if float(np.max(dimensions) / voxel) > 600 or float(np.prod(np.maximum(dimensions / voxel, 1))) > 60_000_000:
+        raise ValueError('体素重建范围过大，请增大体素尺寸或先分件。')
+    select_objects([obj])
+    obj.data.remesh_voxel_size = voxel
+    if 'FINISHED' not in bpy.ops.object.voxel_remesh() or not obj.data.polygons:
+        raise ValueError('体素重建未生成有效网格。请减小体素尺寸。')
 
 
 def union_parts(objects):
@@ -445,7 +465,7 @@ def union_parts(objects):
         part = quality.capture([obj])[obj.name]
         volume = np.einsum('ij,ij->', part.vertices[part.triangles[:, 0]],
                            np.cross(part.vertices[part.triangles[:, 1]], part.vertices[part.triangles[:, 2]]))
-        if volume <= 0 or len(part.triangles) > 120_000 or quality.self_intersections(part):
+        if volume <= 0 or quality.inspect_intersections({obj.name: part})['status'] != 'clear':
             raise ValueError('布尔并集要求部件朝外，且各自通过自相交检查。')
     target, *tools = objects
     select_objects([target])
@@ -460,16 +480,17 @@ def union_parts(objects):
     return [target]
 
 
-def adoption(report):
+def adoption(report, part_readbacks):
     before, after = report['before'], report['after']
     blocking, review = [], []
     if any(after[key] for key in ('boundary_edges', 'nonmanifold_edges', 'nonmanifold_vertices',
                                   'inconsistent_normals', 'degenerate_faces', 'duplicates', 'flipped_shell')):
         blocking.append('网格还有开口、非流形、法线或重复面缺陷。')
-    if after['self_intersections']:
+    inspection = after['intersection_check']
+    if inspection['found_pairs']:
         blocking.append('仍有自相交或重叠壳体。')
-    if after['self_intersections'] is None:
-        review.append('超过 12 万三角面，自相交未测，请在切片软件复核。')
+    if inspection['status'] == 'incomplete':
+        review.append('自相交检测达到时限，请分件后复检或在切片软件复核。')
     if not after['measurements']['dimensions_passed']:
         blocking.append('超出已声明的尺寸公差。尺寸件可回到生成任务，调整源参数后重做。')
     if after['bore'] and not after['bore']['passed']:
@@ -485,6 +506,14 @@ def adoption(report):
         review.append('布尔并集合并了独立部件，请确认所有装配关系。')
     if not after['fits_a1']:
         review.append('模型超出 A1 标称成型空间。')
+    readbacks = [report['readback'], *part_readbacks]
+    if any(not record['matched'] for record in readbacks):
+        blocking.append('STL 回读的曲面、位置或部件数量与候选版不一致。')
+    if any(record['degenerate_faces'] or not record['closed'] or record['intersection_check']['found_pairs']
+           for record in readbacks):
+        blocking.append('STL 回读发现拓扑缺陷，处理后才能采用。')
+    if any(record['intersection_check']['status'] == 'incomplete' for record in readbacks):
+        review.append('STL 回读的自交检测达到时限，请复核。')
     return {'blocking': blocking, 'review': review, 'automatic': not blocking and not review}
 
 
@@ -492,19 +521,11 @@ def export_stl(objects, path, parts):
     select_objects(objects)
     result = bpy.ops.wm.stl_export(filepath=str(path), export_selected_objects=True, global_scale=1000, ascii_format=False)
     surface = quality.combined({obj.name: parts[obj.name] for obj in objects})
-    count = len(surface.triangles)
-    if 'FINISHED' not in result or path.stat().st_size != 84 + 50 * count:
-        raise ValueError('打印用 STL 的导出回读校验失败。')
-    with path.open('rb') as stream:
-        stream.seek(80)
-        read_count = struct.unpack('<I', stream.read(4))[0]
-        dtype = np.dtype([('normal', '<f4', (3,)), ('points', '<f4', (3, 3)), ('attribute', '<u2')])
-        points = np.fromfile(stream, dtype=dtype)['points'].reshape(-1, 3)
-    if (read_count != count or not np.isfinite(points).all() or
-            not np.allclose([points.min(axis=0), points.max(axis=0)], surface.bounds * 1000, rtol=1e-6, atol=.001)):
-        raise ValueError('STL 回读尺寸与修复结果不一致。')
-    return {'triangles': read_count, 'min_mm': [round(float(n), 4) for n in points.min(axis=0)],
-            'max_mm': [round(float(n), 4) for n in points.max(axis=0)]}
+    if 'FINISHED' not in result:
+        raise ValueError('打印用 STL 导出失败。')
+    components = sum(quality.topology(obj)['components'] for obj in objects)
+    _, report = quality.verify_stl(path, surface, components)
+    return report
 
 
 def export_3mf(parts, path):
@@ -547,6 +568,7 @@ def main(source, output, additional=()):
     bpy.ops.wm.read_factory_settings(use_empty=True)
     objects = []
     origins = {}
+    import_rejected = {}
     vertices = faces = 0
     for index, file in enumerate((source, *additional)):
         imported = import_mesh(file, options['unit'])
@@ -561,22 +583,47 @@ def main(source, output, additional=()):
                 raise ValueError('模型超过 50 万面或 256 个网格零件，请先分件。')
             if not points or not polygons or not np.isfinite(np.asarray(points)).all():
                 raise ValueError('模型缺少有效顶点或面。')
+            # Welding GLB seams can collapse a face to repeated vertex indices.
+            # These loops cannot be inspected safely by Blender's mesh topology tools.
+            usable = [polygon for polygon in polygons if len(set(polygon)) == len(polygon)]
+            if not usable:
+                raise ValueError('一个网格部件没有可用的多边形。')
             mesh = bpy.data.meshes.new('Print mesh')
-            mesh.from_pydata(points, [], polygons)
+            mesh.from_pydata(points, [], usable)
             mesh.update()
             obj = bpy.data.objects.new(Path(name).stem if len(imported) == 1 else label, mesh)
             bpy.context.collection.objects.link(obj)
             objects.append(obj)
             origins[obj.name] = name
+            if len(usable) != len(polygons):
+                import_rejected[obj.name] = len(polygons) - len(usable)
     bpy.context.view_layer.update()
     event(journal, 'inspect', '正在检测原件的拓扑、尺寸与打印风险。')
     before, original = inspect(objects, options)
+    if import_rejected:
+        before['degenerate_faces'] += sum(import_rejected.values())
+        for part in before['parts']:
+            part['degenerate_faces'] += import_rejected.get(part['name'], 0)
+        event(journal, 'inspect', '已记录 {} 个顶点重合的退化面，检测时会跳过这些面。'.format(
+            sum(import_rejected.values())), level='warning')
     event(journal, 'inspect', f'原件检测得到 {before["triangles"]:,} 个三角面、{before["boundary_edges"]} 条边界边。')
     export_preview(objects, output / 'original.glb')
     report = {'printer': 'Bambu Lab A1', 'build_mm': BUILD_MM, 'options': options, 'before': before, 'after': None,
-              'engine': {'name': 'Blender', 'version': bpy.app.version_string}, 'part_sources': origins}
+              'engine': {'name': 'Blender', 'version': bpy.app.version_string}, 'part_sources': origins,
+              'import_rejected_faces': import_rejected}
     if options['apply']:
         event(journal, 'repair', '正在按所选参数处理模型网格。')
+        scale = 1
+        if options['height_mm']:
+            height = quality.measured_dimensions(original, [None] * 3, 0)['dimensions_mm'][2]
+            if height < .001:
+                raise ValueError('模型高度接近零，无法按目标高度缩放。')
+            scale = options['height_mm'] / height
+            for obj in objects:
+                obj.data.transform(Matrix.Scale(scale, 4))
+                obj.data.update()
+            original = {name: quality.Surface(part.vertices * scale, part.triangles)
+                        for name, part in original.items()}
         operations, openings = [], {}
         for obj in objects:
             outcome, repairs = repair(obj, options, before)
@@ -590,28 +637,14 @@ def main(source, output, additional=()):
             objects = union_parts(objects)
         event(journal, 'verify', '正在复测修复结果并比较前后曲面。')
         after, revised = inspect(objects, options)
-        scale = 1
-        if options['height_mm']:
-            height = after['dimensions_mm'][2]
-            if height < .001:
-                raise ValueError('模型高度接近零，无法按目标高度缩放。')
-            scale = options['height_mm'] / height
-            for obj in objects:
-                obj.data.transform(Matrix.Scale(scale, 4))
-                obj.data.update()
-            after, revised = inspect(objects, options)
         report['scale'] = scale
         report['after'] = after
         report['dimension_change_mm'] = [round(b - a, 3) for a, b in zip(before['dimensions_mm'], after['dimensions_mm'])]
-        normalized = {name: quality.Surface(part.vertices / scale, part.triangles) for name, part in revised.items()}
         if report['union']:
             original = {objects[0].name: quality.combined(original)}
             openings = {}
-        report['surface'] = quality.compare(original, normalized, openings,
+        report['surface'] = quality.compare(original, revised, openings,
                                             limits=(options['p95_mm'], options['max_drift_mm']))
-        report['adoption'] = adoption(report)
-        for message in (*report['adoption']['blocking'], *report['adoption']['review']):
-            event(journal, 'verify', message, level='warning')
         orientation = options['orientation']
         upright = 'XYZ'.index(orientation[0])
         if orientation != 'Z+':
@@ -630,15 +663,8 @@ def main(source, output, additional=()):
         export_preview(objects, output / 'repaired.glb')
         report['readback'] = export_stl(objects, output / 'model.stl', revised)
         report['print_parts'] = len(objects)
-        if not report['adoption']['blocking']:
-            model_3mf = output / 'model.3mf'
-            try:
-                report['3mf'] = export_3mf(revised, model_3mf)
-            except (ValueError, ElementTree.ParseError) as error:
-                model_3mf.unlink(missing_ok=True)
-                report['3mf_issue'] = str(error)
+        assembly = []
         if len(objects) > 1:
-            assembly = []
             for index, obj in enumerate(objects, 1):
                 name = f'part-{index:03}.stl'
                 assembly.append({'name': obj.name, 'source': origins[obj.name], 'file': name,
@@ -646,6 +672,16 @@ def main(source, output, additional=()):
             (output / 'assembly.json').write_text(json.dumps({'unit': 'mm', 'parts': assembly,
                 'placement': report.get('placement'), 'import': '按清单顺序作为同一对象的多个部件导入，核对相对位置。'},
                 ensure_ascii=False), encoding='utf-8')
+        report['adoption'] = adoption(report, assembly)
+        for message in (*report['adoption']['blocking'], *report['adoption']['review']):
+            event(journal, 'output', message, level='warning')
+        if not report['adoption']['blocking']:
+            model_3mf = output / 'model.3mf'
+            try:
+                report['3mf'] = export_3mf(revised, model_3mf)
+            except (ValueError, ElementTree.ParseError) as error:
+                model_3mf.unlink(missing_ok=True)
+                report['3mf_issue'] = str(error)
     if not options['apply']:
         event(journal, 'output', '正在整理检测报告与原件预览。')
     (output / 'report.json').write_text(json.dumps(report, ensure_ascii=False, allow_nan=False), encoding='utf-8')

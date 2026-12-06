@@ -1,27 +1,33 @@
 """Run the production queue and deliver validated assets over desktop IPC."""
 
 import json
+import os
 import socket
+import sqlite3
 import webbrowser
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
+from copy import copy
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
 from .api_errors import ApiError
-from .artifacts import MANIFEST, available_artifacts, delivery_checks, write_json
+from .artifacts import MANIFEST, available_artifacts, delivery_checks, file_size, write_json
+from .cloud_run import cloud_figurine
 from .cloud_settings import CloudSettings
+from .diagnostics import TOOL_GUIDES, diagnose, tool_candidates, tool_check
 from .exports import ExportLocation, save_files
 from .jobs import FILE_CLOUD_MODELS, FILE_MODEL_FIELDS, JobStore
 from .model_catalog import LOCAL_CAPABILITIES, needs_comfy
-from .local_services import DESKTOP_COMFY_PORT, local_services, managed_service_files
+from .local_services import DESKTOP_COMFY_PORT, OLLAMA_ADDRESS, local_services, managed_service_files
 from .migration import Migration
+from .model_files import MODEL_FILES
 from .repair import REPAIR_FILES, REPAIR_PROJECT, RepairWorkspace
-from .server import worker_lock
+from .queue_runner import process_jobs, worker_lock
 from .recipes import INCOMPATIBLE, compatible
 from .workbench import CLOUD_SETTINGS_PATH, JOB_PATH, LOCAL_MODEL_ACTION, Workbench, can_bundle, job_asset
-from .workflow import Settings, run_job
+from .workflow import Settings, WorkflowError, json_api
 
 
 PROVIDER_CONSOLES = {
@@ -29,9 +35,15 @@ PROVIDER_CONSOLES = {
     'https://console.cloud.tencent.com/tokenhub/apikey?regionId=1',
     'https://developers.tripo3d.com/en/keys',
     'https://www.meshy.ai/developers/keys',
+    'https://fal.ai/dashboard/keys',
     'https://console.cloud.tencent.com/cam/capi',
+    'https://github.com/luoyuxuang-SilverWolf/FableSpool/releases',
+    *TOOL_GUIDES.values(),
 }
-MEDIA_FILES = {'front.png', 'left.png', 'back.png', 'raw.glb', 'asset.glb', 'preview.glb'}
+KNOWN_TOOLS = ('ollama/ollama.exe', 'ComfyUI_windows_portable/ComfyUI/main.py',
+               'blender-4.5.16-windows-x64/blender.exe', 'TripoSR/run.py')
+MEDIA_FILES = {'front.png', 'left.png', 'back.png', 'right.png', 'texture.png',
+               'raw.glb', 'asset.glb', 'preview.glb', 'part.stl', 'model.stl', 'bust.stl'}
 
 
 def open_provider(url):
@@ -46,15 +58,26 @@ class DesktopProduction:
         self.exports = ExportLocation(self.workspace)
         self.repair = RepairWorkspace(self.workspace, self.store, self.exports)
         self.tools_file = self.store.root / 'local-tools.json'
+        self.tool_paths_file = self.store.root / 'tool-paths.json'
         self.tools_warning = ''
-        self.cloud = CloudSettings(self.store.root, Settings(tools=self.load_tools(), default_comfy_port=DESKTOP_COMFY_PORT))
+        self.cloud = CloudSettings(self.store.root, self.tool_settings(self.load_tools()))
         self.workbench = Workbench(self.store, self.cloud.base, self.cloud)
         self.services = ExitStack()
         self.launches = {}
         self.lock = Lock()
+        self.repair_environment_lock = Lock()
         self.migration = Migration(self.store, self.cloud, self.lock)
         self.stop = Event()
-        self.worker = Thread(target=self.process, daemon=True)
+        self.runtime_file = self.store.root / 'runtime-preferences.json'
+        self.keep_awake = True
+        if self.runtime_file.is_file():
+            try:
+                self.keep_awake = json.loads(self.runtime_file.read_text(encoding='utf-8')).get('keep_awake') is not False
+            except (OSError, ValueError, AttributeError):
+                pass
+        self.power_worker = Thread(target=self.manage_wake_state, name='fablespool-power', daemon=True) if os.name == 'nt' else None
+        self.worker = self.make_worker('local')
+        self.cloud_worker = self.make_worker('cloud')
 
     def load_tools(self):
         if self.tools_file.is_file():
@@ -69,23 +92,64 @@ class DesktopProduction:
         beside = self.workspace.parent / 'tools'
         return beside if beside.is_dir() else self.workspace / 'tools'
 
+    def tool_paths(self):
+        try:
+            data = json.loads(self.tool_paths_file.read_text(encoding='utf-8'))
+            return {name: path for name, path in data.items()
+                    if name in ('blender', 'freecad') and isinstance(path, str) and Path(path).is_absolute()}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def tool_settings(self, tools):
+        settings = Settings(tools=tools, default_comfy_port=DESKTOP_COMFY_PORT)
+        for name, path in self.tool_paths().items():
+            setattr(settings, name, path)
+        return settings
+
     def __enter__(self):
         self.store.recover()
         self.worker.start()
+        self.cloud_worker.start()
+        if self.power_worker:
+            self.power_worker.start()
         return self
 
     def __exit__(self, *_):
         self.workbench.local_models.close()
         self.stop.set()
+        if self.power_worker:
+            self.power_worker.join(timeout=1)
         self.worker.join(timeout=1)
+        self.cloud_worker.join(timeout=1)
         with self.lock:
             self.services.close()
 
+    def manage_wake_state(self):
+        import ctypes
+
+        set_state = ctypes.windll.kernel32.SetThreadExecutionState
+        set_state.argtypes = [ctypes.c_uint32]
+        set_state.restype = ctypes.c_uint32
+        continuous = 0x80000000
+        system_required = 0x00000001
+        held = False
+        try:
+            while not self.stop.is_set():
+                try:
+                    active = self.keep_awake and (self.repair.lock.locked() or self.store.has_active())
+                except sqlite3.Error:
+                    active = held and self.keep_awake
+                if active != held and set_state(continuous | (system_required if active else 0)):
+                    held = active
+                self.stop.wait(1)
+        finally:
+            if held:
+                set_state(continuous)
+
     def select_tools(self, directory):
         tools = Path(directory).resolve(strict=True)
-        known = ('ollama/ollama.exe', 'ComfyUI_windows_portable/ComfyUI/main.py',
-                 'blender-4.5.16-windows-x64/blender.exe', 'TripoSR/run.py')
-        if not any((tools / path).is_file() for path in known):
+        if not any((tools / path).is_file() for path in KNOWN_TOOLS) and not any(
+                tool_candidates(name, tools, installed=False) for name in ('blender', 'freecad')):
             raise ValueError('请选择包含 Blender、Ollama、ComfyUI 或 TripoSR 的 tools 文件夹。')
         with self.lock, self.workbench.local_models.lock:
             if self.workbench.local_models.busy():
@@ -93,13 +157,13 @@ class DesktopProduction:
             with self.store.connection() as db:
                 if db.execute("""SELECT 1 FROM jobs WHERE status IN ('queued', 'running')
                     AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1)
-                    AND current_workflow(request) LIMIT 1""").fetchone():
+                    AND can_execute(request) LIMIT 1""").fetchone():
                     raise ValueError('请等待当前生产队列结束，再更换工具目录。')
             try:
                 location = tools.relative_to(self.workspace)
             except ValueError:
                 location = Path('..') / tools.relative_to(self.workspace.parent) if self.workspace.parent in tools.parents else tools
-            settings = Settings(tools=tools, default_comfy_port=DESKTOP_COMFY_PORT)
+            settings = self.tool_settings(tools)
             write_json(self.tools_file, {'tools': str(location)})
             self.tools_warning = ''
             if tools != self.cloud.base.tools:
@@ -109,12 +173,14 @@ class DesktopProduction:
                     self.cloud.base = settings
             return {'path': str(tools)}
 
-    def start_services(self, mode, kind, cloud_model=None, *, local_model=None, wait=False, wait_limit=90):
+    def start_services(self, mode, kind, cloud_model=None, *, local_model=None, only=None, wait=False, wait_limit=90):
         needed = []
         if mode == 'local' or cloud_model in FILE_CLOUD_MODELS:
             needed.append('ollama')
         if mode == 'local' and kind == 'figurine' and needs_comfy(local_model):
             needed.append('comfy')
+        if only:
+            needed = [name for name in needed if name == only]
         with self.lock:
             for name in needed:
                 previous = self.launches.get(name)
@@ -135,44 +201,164 @@ class DesktopProduction:
                     except OSError:
                         self.stop.wait(.4)
 
-    def describe_diagnostics(self, result):
+    def describe_diagnostics(self, result, local_model=None):
         settings = self.cloud.base
         result['environment'] = {
             'workspace': str(self.workspace), 'tools': str(settings.tools),
             'ollama': settings.ollama, 'comfy': settings.comfy, 'warning': self.tools_warning,
         }
+        if self.tools_warning:
+            ready = any((settings.tools / path).is_file() for path in KNOWN_TOOLS)
+            result['checks'].insert(0, {'id': 'tools', 'label': '工具目录', 'status': 'invalid_config',
+                                        'message': self.tools_warning, 'repair_action': 'tools' if ready else None})
         for check in result['checks']:
             name = check['id']
-            if name not in ('ollama', 'comfy') or check['status'] != 'unreachable':
+            state = check['status']
+            if state in ('ready', 'configured'):
                 continue
-            required = managed_service_files(settings, name)
-            missing = next((path for path in required if not path.is_file()), None)
-            if missing:
-                check.update(status='missing_config', message='工具目录中缺少 {}。请核对工具目录。'.format(
-                    missing.relative_to(settings.tools)))
-            elif name in self.launches:
-                process, started = self.launches[name]
-                if process.poll() is None and monotonic() - started < 90:
-                    check.update(status='starting', message='服务仍在启动，等端口就绪后重新检查。')
-                else:
-                    log = 'ollama.log' if name == 'ollama' else 'comfyui.log'
-                    check.update(status='start_failed', message='服务未能及时就绪，请查看工作区 production/{}。'.format(log))
+            if name in TOOL_GUIDES:
+                check['guide'] = TOOL_GUIDES[name]
+            if name in ('blender', 'freecad'):
+                candidates = [str(path) for path in tool_candidates(name, settings.tools)
+                              if str(path) != getattr(settings, name)]
+                if candidates:
+                    check.update(repair_action=name, candidates=candidates)
+            if name == 'ollama_model' and settings.ollama == OLLAMA_ADDRESS:
+                check['repair_action'] = name
+            if name in ('ollama', 'comfy') and state == 'unreachable':
+                files = managed_service_files(settings, name)
+                missing = next((file for file in files if not file.is_file()), None)
+                if missing:
+                    check.update(status='missing_config', message='工具目录中缺少 {}。请选择正确目录或查看安装说明。'.format(
+                        missing.relative_to(settings.tools)))
+                elif files:
+                    previous = self.launches.get(name)
+                    if previous and previous[0].poll() is None:
+                        check.update(status='starting', message='服务正在启动。请稍后重新检测，启动失败时可查看 production 中的服务日志。')
+                    else:
+                        check['repair_action'] = name
+        if result['mode'] == 'local' and result['kind'] == 'figurine':
+            identifier = local_model or settings.default_local_model
+            self.describe_weights(result['checks'], settings, identifier)
         return result
 
-    def process(self):
-        while not self.stop.is_set():
-            with self.lock:
-                job = self.store.claim()
-            if job is None:
-                self.stop.wait(.35)
-                continue
-            request = job['request']
-            cloud_model = next((model for model, provider in FILE_CLOUD_MODELS.items()
-                                if provider + '_model' in job['models']), None) if job['models'].keys() & FILE_MODEL_FIELDS else None
-            self.start_services(request['mode'], request['kind'], cloud_model,
-                                local_model=job['models'].get('local_model'), wait=True)
-            if not self.stop.is_set():
-                run_job(self.cloud.effective(), self.store, job)
+    def describe_weights(self, checks, settings, identifier):
+        if identifier not in MODEL_FILES or not managed_service_files(settings, 'comfy'):
+            return
+        model = next(row for row in self.workbench.local_models.status(settings)['models'] if row['id'] == identifier)
+        item = next((check for check in checks if check['id'] == 'comfy_model'), None)
+        state = model['state']
+        if not item:
+            item = {'id': 'comfy_model', 'label': '本地几何模型'}
+            checks.append(item)
+        if state in ('downloading', 'verifying', 'pausing'):
+            item.update(status='starting', message='正在下载或校验模型权重。', model_download=identifier,
+                        downloaded=model['current_bytes'], total=model['total_bytes'])
+        elif state == 'ready' and not model.get('error'):
+            if 'status' not in item:
+                item.update(status='ready', message='已找到 {} 权重文件。'.format(model['label']))
+            if not model.get('used'):
+                item.update(repair_action='comfy_model', repair_label='校验并修复')
+        elif state == 'unavailable':
+            item.update(status='invalid_config', message='模型目录路径无效，请重新选择工具目录。')
+        else:
+            item.update(status='missing_dependency',
+                        message=model.get('error') or '权重缺失、不完整或与预期大小不符。')
+            if not model.get('used'):
+                item['repair_action'] = 'comfy_model'
+
+    def environment(self, mode, kind, cloud_model=None, local_model=None):
+        return self.describe_diagnostics(diagnose(self.cloud.effective(), mode, kind, cloud_model, local_model), local_model)
+
+    def repair_tool(self, name, requested=None):
+        with self.lock:
+            settings = self.cloud.base
+            matches = [str(path) for path in tool_candidates(name, settings.tools) if str(path) != getattr(settings, name)]
+            if requested is not None:
+                if requested not in matches:
+                    raise ValueError('工具候选路径已变化，请重新检测。')
+                matches = [requested]
+            if len(matches) > 1:
+                raise ValueError('找到多个候选工具，请选择要使用的路径。')
+            if matches and tool_check(name, matches[0], '')['status'] == 'ready':
+                write_json(self.tool_paths_file, {**self.tool_paths(), name: matches[0]})
+                updated = copy(settings)
+                setattr(updated, name, matches[0])
+                with self.cloud.lock:
+                    self.cloud.base = updated
+                return
+        raise ValueError('未找到可以启动的工具。请选择正确的 tools 目录或查看安装说明。')
+
+    def repair_environment(self, target, actions, candidates):
+        if not isinstance(actions, list) or not actions or len(actions) > 8 or any(not isinstance(item, str) for item in actions):
+            raise ValueError('请选择检查结果中的修复项。')
+        if not isinstance(candidates, dict) or any(key not in ('blender', 'freecad') or not isinstance(value, str)
+                                                  for key, value in candidates.items()):
+            raise ValueError('请选择检测到的工具路径。')
+        if not self.repair_environment_lock.acquire(blocking=False):
+            raise ValueError('环境修复正在运行，请等待复检完成。')
+        try:
+            result = self.environment(*target)
+            failures = {}
+            for action in dict.fromkeys(actions):
+                if not any(item.get('repair_action') == action for item in result['checks']):
+                    continue
+                try:
+                    if action == 'tools':
+                        self.select_tools(self.cloud.base.tools)
+                    elif action in ('freecad', 'blender'):
+                        self.repair_tool(action, candidates.get(action))
+                    elif action in ('ollama', 'comfy'):
+                        self.start_services(*target[:3], local_model=target[3], only=action, wait=True, wait_limit=25)
+                    elif action == 'ollama_model':
+                        settings = self.cloud.base
+                        json_api(settings.ollama + '/api/pull', {'model': settings.ollama_model, 'stream': False},
+                                 local=True, timeout=600)
+                    elif action == 'comfy_model':
+                        settings = self.cloud.base
+                        identifier = target[3] or settings.default_local_model
+                        self.workbench.local_models.request(settings, identifier, 'repair', {})
+                except (OSError, ValueError, WorkflowError) as error:
+                    failures[action] = str(error) if isinstance(error, ValueError) else '修复未完成。请检查网络、磁盘空间或服务状态。'
+                result = self.environment(*target)
+            result['repair_errors'] = failures
+            return result
+        finally:
+            self.repair_environment_lock.release()
+
+    def make_worker(self, lane):
+        return Thread(target=process_jobs, args=(self.store, self.cloud.base, self.stop, self.cloud),
+                      kwargs={'lane': lane, 'prepare': self.prepare_job, 'lock': self.lock}, daemon=True)
+
+    def prepare_job(self, job, lane):
+        request = job['request']
+        if cloud_figurine(request) and (lane == 'local' or file_size(self.store.directory(job['id']) / 'plan.json')):
+            return
+        cloud_model = next((model for model, provider in FILE_CLOUD_MODELS.items()
+                            if provider + '_model' in job['models']), None) if job['models'].keys() & FILE_MODEL_FIELDS else None
+        self.start_services(request['mode'], request['kind'], cloud_model,
+                            local_model=job['models'].get('local_model'), wait=True)
+
+    def workers_online(self):
+        return self.worker.is_alive() and self.cloud_worker.is_alive()
+
+    def prepare_update(self):
+        with self.lock, self.workbench.local_models.lock, self.store.connection() as db:
+            running = db.execute("SELECT 1 FROM jobs WHERE status='running' AND can_execute(request) LIMIT 1").fetchone()
+            if running or self.repair.lock.locked() or self.workbench.local_models.busy() or (
+                    self.migration.thread and self.migration.thread.is_alive()):
+                raise ApiError('生成、修复、迁移或模型下载正在运行。请等操作结束再开始更新。', 'update_workspace_busy', 409)
+            backup_dir = self.store.root / '.update-backups'
+            backup_dir.mkdir(exist_ok=True)
+            temporary = backup_dir / 'jobs.sqlite3.tmp'
+            try:
+                with closing(sqlite3.connect(temporary)) as backup:
+                    db.backup(backup)
+                temporary.replace(backup_dir / 'jobs.sqlite3')
+            finally:
+                temporary.unlink(missing_ok=True)
+            self.stop.set()
+        return {'ready': True}
 
     def request(self, path, body=None):
         target = urlsplit(path)
@@ -182,17 +368,29 @@ class DesktopProduction:
         if body is not None and target.path == '/api/queue/restart':
             with self.lock:
                 if not self.worker.is_alive():
-                    self.store.recover()
-                    self.worker = Thread(target=self.process, daemon=True)
+                    self.store.recover('local')
+                    self.worker = self.make_worker('local')
                     self.worker.start()
-            return {'value': {'worker_online': self.worker.is_alive()}, 'assets': {}}
+                if not self.cloud_worker.is_alive():
+                    self.store.recover('cloud')
+                    self.cloud_worker = self.make_worker('cloud')
+                    self.cloud_worker.start()
+            return {'value': {'worker_online': self.workers_online()}, 'assets': {}}
         if body is not None and (target.path == '/api/jobs' or match and match[2] in ('retry', 'clone')) \
-                and not self.worker.is_alive():
+                and not self.workers_online():
             raise ApiError('生产队列已停止。请重新打开 FableSpool 后再提交任务。', 'queue_unavailable', 503)
         if body is not None:
             limit = 8192 if target.path.startswith(CLOUD_SETTINGS_PATH) else 29 * 1024 * 1024
             if len(json.dumps(body, ensure_ascii=False).encode('utf-8')) > limit:
                 raise ValueError('请求数据超过容量上限。')
+        if target.path == '/api/runtime/preferences' and body is not None:
+            if not isinstance(body, dict) or type(body.get('keep_awake')) is not bool:
+                raise ValueError('无效的系统休眠设置。')
+            enabled = body['keep_awake']
+            if enabled != self.keep_awake:
+                write_json(self.runtime_file, {'keep_awake': enabled})
+                self.keep_awake = enabled
+            return {'value': {'keep_awake': self.keep_awake}, 'assets': {}}
         if target.path == '/api/repair' and body is None:
             return {'value': self.repair.projects(), 'assets': {}}
         if target.path == '/api/repair/from-job' and body is not None:
@@ -210,12 +408,15 @@ class DesktopProduction:
                 else:
                     value = self.repair.change(identifier, action, body)
                 return {'value': value, 'assets': {}}
-        diagnostics = target.path == '/api/diagnostics' and body is None
-        if diagnostics:
+        if target.path in ('/api/diagnostics', '/api/diagnostics/repair'):
             query = parse_qs(target.query, max_num_fields=8)
-            self.start_services(query.get('mode', ['local'])[0], query.get('kind', ['figurine'])[0],
-                                query.get('cloud_model', [None])[0], local_model=query.get('local_model', [None])[0],
-                                wait=True, wait_limit=25)
+            scenario = tuple(query.get(key, [default])[0] for key, default in (
+                ('mode', 'local'), ('kind', 'figurine'), ('cloud_model', None), ('local_model', None)))
+            if target.path == '/api/diagnostics' and body is None:
+                return {'value': self.environment(*scenario), 'assets': {}}
+            if target.path == '/api/diagnostics/repair' and isinstance(body, dict):
+                return {'value': self.repair_environment(scenario, body.get('actions'), body.get('candidates', {})), 'assets': {}}
+            raise ValueError('无效的环境检查请求。')
         model_action = LOCAL_MODEL_ACTION.fullmatch(target.path)
         if body is not None and model_action and model_action[2] in ('probe', 'smoke') and model_action[1] in LOCAL_CAPABILITIES:
             if needs_comfy(model_action[1]):
@@ -225,10 +426,8 @@ class DesktopProduction:
             value = [self.workbench.view(job) for job in self.store.list(limit=None)]
         else:
             value, _ = self.workbench.request(path, body)
-        if diagnostics:
-            value = self.describe_diagnostics(value)
         if isinstance(value, dict) and target.path == '/api/jobs' and body is None and 'items' in value:
-            value['worker_online'] = self.worker.is_alive()
+            value['worker_online'] = self.workers_online()
         assets = {}
         if legacy_jobs:
             for job in value:
@@ -249,7 +448,8 @@ class DesktopProduction:
         return {'value': value, 'assets': assets}
 
     def add_published_media(self, assets, job):
-        self.add_media(assets, job, ['artifacts/' + name for name in job['artifacts'] if name in MEDIA_FILES])
+        self.add_media(assets, job, ['artifacts/' + name for name in job['artifacts']
+                                    if name in MEDIA_FILES or Path(name).suffix.lower() in {'.glb', '.stl', '.obj', '.3mf'}])
 
     def add_media(self, assets, job, actions):
         directory = self.store.directory(job['id'])

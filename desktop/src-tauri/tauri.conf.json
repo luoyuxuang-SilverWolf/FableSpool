@@ -1,33 +1,41 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FableSpool",
-  "version": "0.2.7",
+  "version": "0.3.1",
   "identifier": "app.fablespool.desktop",
   "build": {
     "beforeDevCommand": "npm run prepare:desktop",
     "beforeBuildCommand": "npm run prepare:desktop",
-    "frontendDist": "../.build/ui"
+    "frontendDist": "../frontend/dist"
   },
   "app": {
     "withGlobalTauri": true,
     "windows": [
       {
         "label": "main",
-        "title": "FableSpool · 3D 模型生产",
+        "title": "FableSpool Studio · 3D 模型生成与打印修复",
         "create": false,
         "decorations": false,
-        "backgroundColor": "#202020",
+        "backgroundColor": "#121212",
         "zoomHotkeysEnabled": false,
         "dragDropEnabled": false,
-        "width": 1240,
-        "height": 800,
-        "minWidth": 620,
-        "minHeight": 520
+        "width": 1360,
+        "height": 860,
+        "minWidth": 760,
+        "minHeight": 560
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost blob:; img-src 'self' asset: http://asset.localhost data: blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'",
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost blob: data:; img-src 'self' asset: http://asset.localhost data: blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'",
       "assetProtocol": { "enable": true, "scope": [] }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQzRUU5ODRENzA1QUE3NEYKUldSUHAxcHdUWmp1UTlYSDUzTU9ueFBuNWpLY2tuMk9nYUYydDFPd3FRUWJiUnZlNE1wNXRDQ3MK",
+      "requireSignedVersion": true,
+      "endpoints": ["https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/latest/download/latest.json"],
+      "windows": { "installMode": "passive" }
     }
   },
   "bundle": {

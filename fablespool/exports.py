@@ -94,4 +94,4 @@ def save_files(destination, sources, *, bundle, protected, checks=None):
                 temp.unlink(missing_ok=True)
             except OSError:
                 pass
-    return {'name': path.name, 'bytes': size}
+    return {'name': path.name, 'bytes': size, 'path': str(path)}

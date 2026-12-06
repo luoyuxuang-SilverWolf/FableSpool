@@ -1,7 +1,9 @@
 import hashlib
+import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
@@ -96,18 +98,45 @@ class WorkbenchRepairTest(unittest.TestCase):
         self.assertEqual(desktop.cloud.base.tools, tools.resolve())
         self.assertIn('失效', desktop.tools_warning)
 
-    def test_desktop_diagnostics_wait_for_cold_launch_and_report_missing_service(self):
+    def test_desktop_diagnostics_report_missing_service_without_starting_it(self):
         workspace = self.root / 'local-data' / 'desktop'
         desktop = DesktopProduction(workspace)
         path = '/api/diagnostics?mode=local&kind=figurine'
-        diagnostic = {'checks': [{'id': 'ollama', 'status': 'unreachable'}]}
-        with patch.object(desktop, 'start_services') as launch, patch.object(
-                desktop.workbench, 'request', return_value=(diagnostic, 200)):
+        diagnostic = {'mode': 'local', 'kind': 'figurine', 'checks': [{'id': 'ollama', 'status': 'unreachable'}]}
+        with patch.object(desktop, 'start_services') as launch, patch(
+                'fablespool.desktop_production.diagnose', return_value=diagnostic):
             response = desktop.request(path)['value']
-        launch.assert_called_once_with('local', 'figurine', None, local_model=None, wait=True, wait_limit=25)
+        launch.assert_not_called()
         self.assertEqual(response['environment']['workspace'], str(workspace.resolve()))
         self.assertEqual(response['checks'][0]['status'], 'missing_config')
         self.assertIn('ollama.exe', response['checks'][0]['message'])
+
+    def test_environment_repair_starts_only_managed_service_then_rechecks(self):
+        desktop = DesktopProduction(self.root / 'env-repair')
+        executable = desktop.cloud.base.tools / 'ollama/ollama.exe'
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b'executable')
+        before = {'mode': 'local', 'kind': 'dimension', 'checks': [{'id': 'ollama', 'status': 'unreachable'}]}
+        after = {'mode': 'local', 'kind': 'dimension', 'checks': [{'id': 'ollama', 'status': 'ready'}]}
+        with patch.object(desktop, 'start_services') as launch, patch(
+                'fablespool.desktop_production.diagnose', side_effect=[before, after]):
+            response = desktop.request('/api/diagnostics/repair?kind=dimension', {'actions': ['ollama']})['value']
+        launch.assert_called_once_with('local', 'dimension', None, local_model=None, only='ollama', wait=True, wait_limit=25)
+        self.assertEqual(response['checks'][0]['status'], 'ready')
+
+    def test_prepare_update_skips_running_work_and_backs_up_the_queue_when_safe(self):
+        desktop = DesktopProduction(self.root / 'update')
+        job, _ = desktop.workbench.request('/api/jobs', asset_form())
+        desktop.store.claim()
+        with self.assertRaisesRegex(ApiError, '正在运行'):
+            desktop.prepare_update()
+        self.assertFalse(desktop.stop.is_set())
+        desktop.store.update(job['id'], 'queued', 'plan', {})
+        self.assertEqual(desktop.prepare_update(), {'ready': True})
+        self.assertTrue(desktop.stop.is_set())
+        backup = desktop.store.root / '.update-backups/jobs.sqlite3'
+        with closing(sqlite3.connect(backup)) as db:
+            self.assertEqual(db.execute('SELECT id, status FROM jobs').fetchall(), [(job['id'], 'queued')])
 
     def test_corrupt_asset_does_not_replace_existing_export(self):
         source = self.root / 'model.stl'

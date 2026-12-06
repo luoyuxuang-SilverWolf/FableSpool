@@ -1,11 +1,14 @@
 {
   "name": "fablespool-desktop",
-  "version": "0.2.7",
+  "version": "0.3.1",
   "private": true,
   "scripts": {
     "dev": "powershell -NoProfile -ExecutionPolicy Bypass -File ./start-dev.ps1",
+    "dev:ui": "npm --prefix frontend run dev",
+    "build:ui": "npm --prefix frontend run build",
     "build": "tauri build --debug --no-bundle",
     "build:installer": "tauri build --config src-tauri/tauri.installer.conf.json",
+    "build:installer:local": "tauri build --config src-tauri/tauri.installer.conf.json --config src-tauri/tauri.local-installer.conf.json",
     "prepare:desktop": "powershell -NoProfile -ExecutionPolicy Bypass -File ./prepare.ps1"
   },
   "devDependencies": {

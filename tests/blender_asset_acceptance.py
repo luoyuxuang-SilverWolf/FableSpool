@@ -13,7 +13,28 @@ from zipfile import ZipFile
 def seed(root):
     import bmesh
     import bpy
+    import numpy as np
     from mathutils import Matrix
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from fablespool.workers import quality
+
+    triangles = quality.Surface(np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.],
+                                          [.2, .2, -1.], [.2, .2, 1.], [.7, .2, 0.]]),
+                                np.array([[0, 1, 2], [3, 4, 5]]))
+    assert quality.inspect_intersections({'part': triangles})['pairs'] == 1
+    shared_vertex = np.array([[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [.6, .2, -1.], [.2, .6, 1.]])
+    for points, right, expected in (
+            (shared_vertex, [0, 3, 4], 1),
+            (shared_vertex * [1., -1., 1.], [0, 3, 4], 1),
+            (np.array([*shared_vertex[:3], [-1., 0., 0.], [0., -1., 0.]]), [0, 3, 4], 0),
+            (np.array([*shared_vertex[:3], [2., 0., 0.], [0., -1., 0.]]), [0, 3, 4], 0),
+            (np.array([*shared_vertex[:3], [0., -1., 0.], [0., 0., 1.]]), [0, 1, 3], 0),
+            (np.array([*shared_vertex[:3], [.6, .2, 0.], [.2, .6, 0.]]), [0, 3, 4], 1)):
+        surface = quality.Surface(points, np.array([[0, 1, 2], right]))
+        assert quality.inspect_intersections({'part': surface})['pairs'] == expected, right
+    stopped = quality.inspect_intersections({'part': triangles}, seconds=0)
+    assert stopped['status'] == 'incomplete' and stopped['pairs'] is None
 
     def reset():
         bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -180,6 +201,24 @@ def run(blender, root):
     assert result['S6']['failed']['stage'] == 'repair' and result['S6']['failed']['code'] == 'asset_topology'
     assert result['S7']['stages']['assembly']['experimental_parts']['used']
     assert not (root / 'S6/stage-output').exists()
+
+    imported = root / 'repeat-index'
+    output = imported / 'result'
+    output.mkdir(parents=True)
+    source = imported / 'part.obj'
+    source.write_text('v 0 0 0\nv 20 0 0\nv 0 20 0\nv 0 0 20\n'
+                      'f 1 3 2\nf 1 2 4\nf 2 3 4\nf 3 1 4\nf 1 2 1\n', encoding='utf-8')
+    from fablespool.repair import repair_options
+    options = repair_options({'mode': 'auto', 'steps': ['cleanup', 'normals', 'holes', 'intersections']})
+    (imported / 'options.json').write_text(json.dumps({**options, 'apply': True, 'source_names': ['part.obj']}),
+                                          encoding='utf-8')
+    worker = worker.with_name('print_repair.py')
+    if execute(worker, [source, output], output, imported / 'repair.log'):
+        raise RuntimeError('Repeated-index face fixture failed, inspect repair.log')
+    repair = json.loads((output / 'report.json').read_text(encoding='utf-8'))
+    assert repair['before']['degenerate_faces'] == 1 and repair['after']['degenerate_faces'] == 0
+    assert repair['readback']['closed'] and repair['readback']['matched'] and repair['adoption']['automatic']
+    print('Repeated-index face reported and safely skipped', flush=True)
 
 
 if __name__ == '__main__':

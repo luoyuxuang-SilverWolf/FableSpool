@@ -1,0 +1,301 @@
+@import "tailwindcss";
+
+@font-face {
+  font-family: "IBM Plex Sans";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url("/fonts/plex-sans.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "IBM Plex Mono";
+  font-style: normal;
+  font-weight: 400 600;
+  font-display: swap;
+  src: url("/fonts/plex-mono.woff2") format("woff2");
+}
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #121212;
+  --surface-rail: #121212;
+  --surface-0: #151515;
+  --surface-1: #191919;
+  --surface-2: #222222;
+  --surface-3: #2d2d2d;
+  --viewport-bg: #111111;
+  --viewport-radial: rgba(0, 185, 107, 0.05);
+  --border: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
+  --ink: #f0f0f0;
+  --ink-soft: #b5b5b5;
+  --muted: #787878;
+  --link: #3b82f6;
+  --accent: #00b96b;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(0, 185, 107, 0.14);
+  --accent-border: rgba(0, 185, 107, 0.45);
+  --switch-off: #333333;
+  --info: #3b82f6;
+  --info-soft: rgba(59, 130, 246, 0.15);
+  --warn: #f59e0b;
+  --warn-soft: rgba(245, 158, 11, 0.15);
+  --danger: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.15);
+  --ok: #00b96b;
+  --ok-soft: rgba(0, 185, 107, 0.15);
+  --modal-backdrop: rgba(0, 0, 0, 0.68);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.72);
+  --font-sans: "IBM Plex Sans", "Microsoft YaHei UI", "PingFang SC", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", "Cascadia Mono", Consolas, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #ffffff;
+  --surface-rail: #ffffff;
+  --surface-0: #f7f8fa;
+  --surface-1: #ffffff;
+  --surface-2: #f2f3f5;
+  --surface-3: #e5e6eb;
+  --viewport-bg: #f2f4f7;
+  --viewport-radial: rgba(0, 185, 107, 0.05);
+  --border: rgba(0, 0, 0, 0.06);
+  --border-strong: rgba(0, 0, 0, 0.12);
+  --ink: #1d1d1f;
+  --ink-soft: #4e5969;
+  --muted: #86909c;
+  --link: #1677ff;
+  --accent: #00b96b;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(0, 185, 107, 0.11);
+  --accent-border: rgba(0, 185, 107, 0.42);
+  --switch-off: #d9dce2;
+  --info: #1677ff;
+  --info-soft: rgba(22, 119, 255, 0.1);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.11);
+  --danger: #dc2626;
+  --danger-soft: rgba(220, 38, 38, 0.1);
+  --ok: #00b96b;
+  --ok-soft: rgba(0, 185, 107, 0.11);
+  --modal-backdrop: rgba(15, 23, 42, 0.36);
+  --shadow-modal: 0 20px 56px rgba(15, 23, 42, 0.18);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Minimal scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@layer components {
+  /* Recessed inputs matching reference screenshots */
+  .studio-input,
+  .studio-select,
+  .studio-textarea {
+    width: 100%;
+    background: var(--surface-2);
+    color: var(--ink);
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 13px;
+    transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  :root[data-theme="dark"] .studio-input,
+  :root[data-theme="dark"] .studio-select,
+  :root[data-theme="dark"] .studio-textarea {
+    background: #1a1a1a;
+    border-color: var(--border);
+  }
+
+  .studio-input:hover:not(:disabled),
+  .studio-select:hover:not(:disabled),
+  .studio-textarea:hover:not(:disabled) {
+    border-color: var(--border-strong);
+  }
+
+  .studio-input:focus,
+  .studio-select:focus,
+  .studio-textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-soft);
+  }
+
+  .studio-input:disabled,
+  .studio-select:disabled,
+  .studio-textarea:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+  /* Buttons matching Cherry-style rounded pills/controls */
+  .studio-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border-radius: 9px;
+    padding: 7px 13px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-1);
+    color: var(--ink);
+    transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    user-select: none;
+  }
+
+  :root[data-theme="dark"] .studio-btn {
+    background: #1f1f1f;
+    border-color: rgba(255, 255, 255, 0.1);
+  }
+
+  .studio-btn:hover:not(:disabled) {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+  }
+
+  :root[data-theme="dark"] .studio-btn:hover:not(:disabled) {
+    background: #282828;
+  }
+
+  .studio-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+}
+
+.studio-btn-primary {
+  background: var(--accent) !important;
+  color: var(--accent-ink) !important;
+  border-color: transparent !important;
+  font-weight: 600;
+}
+
+.studio-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+/* High-contrast modal primary action (white pill in dark mode, dark pill in light mode, like Image 8) */
+.studio-btn-contrast {
+  background: var(--ink) !important;
+  color: var(--bg) !important;
+  border-color: transparent !important;
+  font-weight: 600;
+}
+
+.studio-btn-contrast:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.studio-btn-danger {
+  background: var(--danger-soft) !important;
+  color: var(--danger) !important;
+  border-color: rgba(239, 68, 68, 0.28) !important;
+}
+
+.studio-btn-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.22) !important;
+}
+
+.studio-btn-ghost {
+  background: transparent !important;
+  border-color: transparent !important;
+  color: var(--ink-soft);
+}
+
+.studio-btn-ghost:hover:not(:disabled) {
+  background: var(--surface-2) !important;
+  color: var(--ink);
+}
+
+/* Grouped rounded-2xl cards matching Images 2, 3, 5, 6 */
+.studio-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+
+.settings-group-card {
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 6px 20px;
+}
+
+.settings-group-title {
+  padding: 12px 0 10px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.settings-row:last-child {
+  border-bottom: none;
+}
+
+.viewport-backdrop {
+  background:
+    radial-gradient(circle at 50% 42%, var(--viewport-radial), transparent 65%),
+    var(--viewport-bg);
+}

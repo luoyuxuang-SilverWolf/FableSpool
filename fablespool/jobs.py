@@ -13,19 +13,16 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .api_errors import ApiError
-from .artifacts import CLOUD_VIEWS_FILE, SCHEMA_VERSION, file_digest, write_json
+from .artifacts import CLOUD_VIEWS_FILE, FINAL_STATES, SCHEMA_VERSION, file_digest, write_json
+from .cloud_models import (CLOUD_MODELS, FILE_CLOUD_MODELS, FILE_MODEL_FIELDS, FILE_PROVIDERS, MESHY_MODEL,
+                           TOKENHUB_MULTIVIEW, TRIPO_MODEL, URL_VIEWS)
+from .cloud_run import CLOUD_LANES, CLOUD_PHASES, cloud_receipt, job_lane
 from .model_catalog import LOCAL_CAPABILITIES, LOCAL_CUSTOM, LOCAL_STANDARD, LOCAL_TRIPOSR, LOCAL_TURBO, PRECISION_MODELS, VIEWS
-from .recipes import INCOMPATIBLE, WORKFLOW_VERSION, compatible
+from .recipes import INCOMPATIBLE, LEGACY_LOCAL, REPAIR_POLICY, WORKFLOW_VERSION, compatible, execution_error, legacy_local, uses_regional_repair
 
 LOCAL_MODELS = tuple(LOCAL_CAPABILITIES)
 SUPPORTED_MODES = ('local', 'cloud_api')
 SUPPORTED_JOB = 'supported_mode(request)'
-TOKENHUB_MULTIVIEW = 'hy-3d-3.1-multiview'
-MESHY_MODEL = 'meshy-7.1'
-TRIPO_MODEL = 'tripo-h3.1'
-FILE_CLOUD_MODELS = {TRIPO_MODEL: 'tripo', MESHY_MODEL: 'meshy'}
-FILE_MODEL_FIELDS = tuple(provider + '_model' for provider in FILE_CLOUD_MODELS.values())
-CLOUD_MODELS = (*FILE_CLOUD_MODELS, 'hy-3d-3.0', 'hy-3d-3.1', TOKENHUB_MULTIVIEW)
 PRINT_STATES = {'awaiting_slice': 'sliced', 'sliced': 'printed'}
 ACTIVE_STATES = ('queued', 'running')
 STATE_LABELS = {
@@ -36,7 +33,11 @@ STATE_LABELS = {
 
 
 def display_status(request, status, held):
-    return 'incompatible' if not compatible(request) else 'import_held' if held else status
+    if not compatible(request):
+        return 'incompatible'
+    if legacy_local(request) and status not in FINAL_STATES:
+        return 'blocked'
+    return 'import_held' if held else status
 
 
 def search_job(request, models, status, held, term):
@@ -67,6 +68,9 @@ def register_job_filter(db):
     db.create_function('job_source', 1, source_of)
     db.create_function('supported_mode', 1, supported_mode)
     db.create_function('current_workflow', 1, lambda request: supported_mode(request) and compatible(json.loads(request)))
+    db.create_function('can_execute', 1, lambda request: supported_mode(request) and execution_error(json.loads(request)) is None)
+    db.create_function('job_lane', 2, lambda request, details: job_lane(json.loads(request), json.loads(details)))
+    db.create_function('next_cloud_poll', 1, lambda details: json.loads(details).get('cloud_run', {}).get('next_poll_at', ''))
 
 
 def timestamp():
@@ -115,9 +119,14 @@ def parse_print_settings(printing):
     return {'printer': 'Bambu Lab P2S', 'material': material, 'nozzle_mm': nozzle, 'layer_height_mm': layer}
 
 
-def parse_cloud_views(value):
-    if not isinstance(value, dict) or not value or set(value) - (set(VIEWS) - {'front'}):
-        raise ValueError('原生多视角需要至少一个左侧、右侧或背面图片地址。')
+def parse_cloud_views(value, mode='sides'):
+    allowed = {'sides': set(VIEWS) - {'front'}, 'optional': set(VIEWS), 'required': set(URL_VIEWS)}[mode]
+    if not isinstance(value, dict) or not value or set(value) - allowed:
+        raise ValueError('请填写所选模型支持的参考图地址。')
+    if mode != 'sides' and 'front' not in value:
+        raise ValueError('请填写云端可读取的正面参考图地址。')
+    if mode == 'optional' and len(value) < 2:
+        raise ValueError('使用多视角地址时，请同时填写正面和至少一张侧背图地址。')
     for url in value.values():
         try:
             if not isinstance(url, str) or not 1 <= len(url) <= 4096 or re.search(r'[\x00-\x20\x7f\\]', url):
@@ -136,8 +145,25 @@ def parse_cloud_views(value):
                 if not address.is_global:
                     raise ValueError
         except ValueError:
-            raise ValueError('侧背参考图须使用腾讯服务可读取的公网 HTTPS 图片地址。') from None
-    return {view: value[view] for view in VIEWS if view in value}
+            raise ValueError('参考图须使用腾讯服务可读取的公网 HTTPS 图片地址。') from None
+    return {view: value[view] for view in URL_VIEWS if view in value}
+
+
+def parse_cloud_delivery(body, model):
+    delivery = body.get('delivery')
+    if delivery not in ('print', 'digital'):
+        raise ValueError('请选择打印模型或数字资产。')
+    if delivery == 'print':
+        if 'material_mode' in body or 'bind_rig' in body:
+            raise ValueError('骨骼和贴图选项适用于数字资产。')
+        return {'delivery': 'print'}
+    can_retain = CLOUD_MODELS.get(model, {}).get('source_material', False)
+    material = body.get('material_mode', 'original' if can_retain else 'geometry')
+    bind_rig = body.get('bind_rig', False)
+    if (material not in ('geometry', 'original', 'reference') or material == 'original' and not can_retain
+            or type(bind_rig) is not bool):
+        raise ValueError('请选择所用模型支持的贴图和骨骼选项。')
+    return {'delivery': 'digital', 'material_mode': material, 'bind_rig': bind_rig}
 
 
 def parse_request(body):
@@ -166,19 +192,16 @@ def parse_request(body):
         'title': title.strip(), 'mode': mode, 'kind': kind, 'description': description.strip(),
         'source_views': {view: 'refs/{}.{}'.format(view, ext) for view, (ext, _) in images.items()},
     }
-    preset = body.get('quality_preset', 'standard')
-    if preset not in ('standard', 'precision'):
-        raise ValueError('请选择有效的本地生成精度。')
-    if preset == 'precision':
-        if not asset or mode != 'local' or kind != 'figurine':
-            raise ValueError('高精度预设适用于本地手办任务。')
-        if body.get('local_model') not in PRECISION_MODELS:
-            raise ValueError('高精度预设需要支持多视角的混元 Turbo 或标准版。')
+    local_model = body.get('local_model')
+    if mode == 'local' and kind == 'figurine':
+        if not asset or body.get('quality_preset', 'precision') != 'precision':
+            raise ValueError('本地手办仅支持高精度资产流程。')
+        if local_model is not None and local_model not in PRECISION_MODELS:
+            raise ValueError('请选择支持高精度的混元 Turbo 或混元标准版。')
         delivery = body.get('delivery', 'print')
         if delivery not in ('print', 'digital'):
             raise ValueError('请选择交付用途。')
-        request.update(quality_preset=preset, delivery=delivery)
-    local_model = body.get('local_model')
+        request.update(quality_preset='precision', delivery=delivery)
     if local_model is not None:
         if mode != 'local' or kind != 'figurine' or local_model not in LOCAL_MODELS:
             raise ValueError('请选择有效的本地几何模型。')
@@ -188,9 +211,15 @@ def parse_request(body):
         request['local_model'] = local_model
     cloud_model = body.get('cloud_model')
     if cloud_model:
-        if cloud_model not in CLOUD_MODELS or mode != 'cloud_api' or kind != 'figurine':
+        if not isinstance(cloud_model, str) or cloud_model not in CLOUD_MODELS or mode != 'cloud_api' or kind != 'figurine':
             raise ValueError('请选择有效的云端手办模型。')
+        if CLOUD_MODELS[cloud_model]['max_views'] == 1 and set(images) != {'front'}:
+            raise ValueError('所选模型仅使用一张正面参考图。')
         request['cloud_model'] = cloud_model
+    if mode == 'cloud_api' and any(key in body for key in ('delivery', 'material_mode', 'bind_rig')):
+        if not asset or kind != 'figurine':
+            raise ValueError('交付用途选项适用于 API 手办任务。')
+        request.update(parse_cloud_delivery(body, cloud_model))
     if asset:
         if not description.strip():
             raise ValueError('请填写模型的质量要求和需要保留的细节。')
@@ -213,7 +242,7 @@ def parse_request(body):
     else:
         length = number(body, 'length_mm', 1, maximum)
         width = number(body, 'width_mm', 1, maximum)
-        hole = number(body, 'hole_mm', 0, min(length, width))
+        hole = number(body, 'hole_mm', 0, min(length, width)) if 'hole_mm' in body else 0.0
         if hole and hole >= min(length, width):
             raise ValueError('孔径必须小于尺寸件的长和宽。')
         request.update(height_mm=height, length_mm=length, width_mm=width, hole_mm=hole)
@@ -281,13 +310,20 @@ class JobStore:
                 + SUPPORTED_JOB + ' ORDER BY created_at DESC, jobs.rowid DESC LIMIT ?',
                 (-1 if limit is None else limit,))]
 
+    def has_active(self):
+        with self.connection() as db:
+            return db.execute("""SELECT 1 FROM jobs WHERE status IN ('queued', 'running')
+                AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1)
+                AND can_execute(request) LIMIT 1""").fetchone() is not None
+
     def page(self, limit, cursor=None, term='', filter_name='all'):
         base = (' FROM jobs LEFT JOIN migrated_jobs ON id=job_id WHERE ' + SUPPORTED_JOB)
-        active = " AND status IN ('queued','running') AND COALESCE(held, 0)=0 AND current_workflow(request)"
+        active = " AND status IN ('queued','running') AND COALESCE(held, 0)=0 AND can_execute(request)"
         filters = {
             'all': '',
             'active': active,
-            'attention': " AND (COALESCE(held,0)=1 OR status IN ('blocked','failed'))",
+            'attention': " AND (COALESCE(held,0)=1 OR status IN ('blocked','failed') OR "
+                         "(status IN ('queued','running') AND NOT can_execute(request)))",
             'done': " AND status IN ('completed','awaiting_slice','sliced','printed')",
             'printable': " AND status IN ('completed','awaiting_slice','sliced','printed') AND current_workflow(request)",
         }
@@ -304,20 +340,23 @@ class JobStore:
             db.execute('BEGIN')
             active_count = db.execute('SELECT count(*)' + base + active).fetchone()[0]
             rows = db.execute(
-                'SELECT id, created_at, updated_at, status, stage, request, models, held, jobs.rowid AS ordering'
+                'SELECT id, created_at, updated_at, status, stage, request, models, details, held, jobs.rowid AS ordering'
                 + base + where + ' ORDER BY created_at DESC, jobs.rowid DESC LIMIT ?', (*params, limit + 1)
             ).fetchall()
         items = []
         for row in rows[:limit]:
             request, models = json.loads(row['request']), json.loads(row['models'])
             state = display_status(request, row['status'], row['held'])
+            phase = CLOUD_PHASES.get(json.loads(row['details']).get('cloud_run', {}).get('phase')) if state in ACTIVE_STATES else None
             items.append({
                 'id': row['id'], 'status': row['status'], 'display_status': state,
                 'stage': row['stage'], 'updated_at': row['updated_at'],
                 'request': {key: request.get(key) for key in ('title', 'mode', 'kind', 'pipeline')},
                 'models': {key: models.get(key) for key in ('geometry', 'planning', 'local_model')},
                 'migration': {'held': True} if row['held'] else None,
+                **({'cloud_phase_label': phase} if phase else {}),
                 **({'compatibility_error': INCOMPATIBLE} if state == 'incompatible' else {}),
+                **({'execution_warning': LEGACY_LOCAL} if state == 'blocked' and legacy_local(request) else {}),
             })
         last = rows[limit - 1] if len(rows) > limit else None
         cursor = (last['created_at'], last['ordering']) if last else None
@@ -368,34 +407,34 @@ class JobStore:
         if request['mode'] not in SUPPORTED_MODES:
             raise ValueError('请选择本地模式或 API 模式。')
         request = {**request, 'workflow_version': WORKFLOW_VERSION}
-        native = request.get('cloud_model') == TOKENHUB_MULTIVIEW
-        if native:
-            if request['mode'] != 'cloud_api' or models.get('tokenhub_model') != 'hy-3d-3.1':
-                raise ValueError('原生多视角须使用 TokenHub HY‑3D 3.1。')
-            cloud_views = parse_cloud_views(cloud_views)
+        url_mode = CLOUD_MODELS.get(request.get('cloud_model'), {}).get('url_mode')
+        if url_mode in ('sides', 'required') or cloud_views and url_mode == 'optional':
+            cloud_views = parse_cloud_views(cloud_views, url_mode)
             if set(images) - {'front', *cloud_views}:
                 raise ValueError('请为选中的侧背文件填写对应图片地址。')
             request = {**request, 'cloud_views': list(cloud_views)}
         elif cloud_views:
             raise ValueError('请选择原生多视角模型后再填写侧背图片地址。')
         if models.get('tokenhub_model'):
-            if 'front' not in images or (not native and set(images) != {'front'}):
+            if 'front' not in images or (not cloud_views and set(images) != {'front'}):
                 raise ValueError('TokenHub 图生 3D 当前接入支持上传一张正面图。请移除侧面和背面图后重试。')
-            image_size = len(images['front'][1])
-            if 4 * ((image_size + 2) // 3) > 6_000_000:
+            if (not cloud_views or url_mode == 'sides') and 4 * ((len(images['front'][1]) + 2) // 3) > 6_000_000:
                 raise ValueError('TokenHub 正面参考图编码后不得超过 6 MB。请压缩图片后重试。')
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             job_id = self.prior_operation(db, operation)
             if job_id is None:
-                job_id, now = self.create_snapshot(request, models, images, workflow, source_job, native, cloud_views)
+                job_id, now = self.create_snapshot(request, models, images, workflow, source_job, cloud_views)
+                details = {'source_job': source_job} if source_job else {}
+                receipt = cloud_receipt(request, models)
+                if receipt:
+                    details['cloud_receipt'] = receipt
                 db.execute('INSERT INTO jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)', (
-                    job_id, now, now, json.dumps(request), json.dumps(models), 'queued', 'plan',
-                    json.dumps({'source_job': source_job} if source_job else {})))
+                    job_id, now, now, json.dumps(request), json.dumps(models), 'queued', 'plan', json.dumps(details)))
                 self.record_operation(db, operation, job_id)
         return self.get(job_id)
 
-    def create_snapshot(self, request, models, images, workflow, source_job, native, cloud_views):
+    def create_snapshot(self, request, models, images, workflow, source_job, cloud_views):
         job_id = uuid.uuid4().hex
         directory = self.directory(job_id)
         (directory / 'refs').mkdir(parents=True)
@@ -409,7 +448,7 @@ class JobStore:
                     'request': request, 'models': models, 'input_files': inputs}
         if source_job:
             snapshot['source_job'] = source_job
-        if native:
+        if cloud_views:
             private = directory / CLOUD_VIEWS_FILE
             private.parent.mkdir(exist_ok=True)
             write_json(private, cloud_views)
@@ -424,25 +463,30 @@ class JobStore:
             raise KeyError('任务不存在。')
         return self.runs / job_id
 
-    def recover(self):
+    def recover(self, lane=None):
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             for row in db.execute("""SELECT * FROM jobs WHERE status='running'
-                AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1) AND current_workflow(request)""").fetchall():
+                AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1) AND can_execute(request)
+                AND (? IS NULL OR job_lane(request, details)=?)""", (lane, lane)).fetchall():
                 details = self.record(row)['details']
                 close_run_clock(details, row['updated_at'])
                 db.execute("UPDATE jobs SET status='queued', details=?, updated_at=? WHERE id=?",
                            (json.dumps(details), timestamp(), row['id']))
 
-    def claim(self):
+    def claim(self, lane=None):
+        if lane is not None and lane not in CLOUD_LANES:
+            raise ValueError('Unknown production lane.')
         with self.connection() as db:
             db.execute('BEGIN IMMEDIATE')
+            now = timestamp()
             row = db.execute("""SELECT * FROM jobs WHERE status='queued'
-                AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1) AND current_workflow(request)
-                ORDER BY created_at, rowid LIMIT 1""").fetchone()
+                AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1) AND can_execute(request)
+                AND (? IS NULL OR job_lane(request, details)=?)
+                AND (? IS NULL OR ?='local' OR next_cloud_poll(details)<=?)
+                ORDER BY created_at, rowid LIMIT 1""", (lane, lane, lane, lane, now)).fetchone()
             if row is None:
                 return None
-            now = timestamp()
             job = self.record(row)
             job['details'].setdefault('timing', {})['running_since'] = now
             db.execute("UPDATE jobs SET status='running', details=?, updated_at=? WHERE id=?",
@@ -466,8 +510,9 @@ class JobStore:
                                  'FROM jobs LEFT JOIN migrated_jobs ON id=job_id WHERE id=?', (existing,)).fetchone()
                 return self.record(row)
             job = self.record(db.execute('SELECT * FROM jobs WHERE id=? AND ' + SUPPORTED_JOB, (job_id,)).fetchone())
-            if not compatible(job['request']):
-                raise ValueError(INCOMPATIBLE)
+            error = execution_error(job['request'])
+            if error:
+                raise ValueError(error)
             migration = db.execute('SELECT held, warnings FROM migrated_jobs WHERE job_id=?', (job_id,)).fetchone()
             held = bool(migration and migration['held'])
             if held != activate_import:
@@ -480,14 +525,25 @@ class JobStore:
             elif job['status'] not in ('blocked', 'failed'):
                 raise ValueError('只有暂停或失败的任务可以恢复。')
             details = job['details']
+            if job['stage'] == 'repair' and uses_regional_repair(job['request']):
+                feedback = details.get('repair_feedback', {})
+                if feedback.get('policy') == REPAIR_POLICY:
+                    if not feedback.get('can_continue'):
+                        raise ApiError('现有局部修复方案已用尽，请查看生成任务的缺陷复核结果。', 'repair_review_required')
+                    details['repair_expanded'] = True
+                    details.pop('repair_feedback', None)
+            cloud_run = details.get('cloud_run', {})
+            cloud_run.pop('next_poll_at', None)
+            cloud_run.pop('transient_failures', None)
             if details.get('paid_confirmation_required'):
                 if not allow_paid:
                     raise ApiError('重新提交可能产生费用，需明确确认。', 'paid_confirmation_required')
-                provider = next((name for name in (*FILE_CLOUD_MODELS.values(), 'tokenhub')
+                provider = next((name for name in (*FILE_PROVIDERS, 'tokenhub')
                                  if name + '_attempt' in details), 'tencent')
                 attempt = details.pop(provider + '_attempt', {})
                 details.setdefault(provider + '_prior_attempts', []).append(attempt)
                 details.pop('paid_confirmation_required')
+                details.pop('cloud_run', None)
             details.pop('failure_code', None)
             if held:
                 close_run_clock(details, job['updated_at'])

@@ -7,14 +7,14 @@ import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
-from threading import Thread
+from threading import Lock, Thread
 from uuid import uuid4
 
 from .artifacts import (FINAL_STATES, MANIFEST, available_artifacts, file_digest, file_size,
                         required_outputs, validate_snapshot, write_json)
 from .desktop import DesktopWorkspace, job_id, within
 from .jobs import SUPPORTED_JOB, JobStore, register_job_filter, timestamp
-from .server import worker_lock
+from .queue_runner import worker_lock
 
 
 ROW = 'id, created_at, updated_at, request, models, status, stage, details, error'
@@ -100,6 +100,24 @@ class Migration:
         self.active = self.root / 'active.json'
         self.selection = None
         self.thread = None
+        self.action_lock = Lock()
+        self.status_lock = Lock()
+
+    def perform(self, action, **arguments):
+        if not self.action_lock.acquire(blocking=False):
+            raise ValueError('数据迁移正在处理另一项操作，请稍后重试。')
+        try:
+            return action(**arguments)
+        finally:
+            self.action_lock.release()
+
+    def batch(self):
+        with self.status_lock:
+            return read_json(self.active) if self.active.is_file() else None
+
+    def write_batch(self, batch):
+        with self.status_lock:
+            write_json(self.active, batch)
 
     def inspect(self, directory):
         root = Path(directory).resolve(strict=True)
@@ -151,12 +169,16 @@ class Migration:
                     'settings': bool(config_hash)}, rows, entries
 
     def status(self):
-        batch = read_json(self.active) if self.active.is_file() else None
+        batch = self.batch()
+        busy = bool(self.thread and self.thread.is_alive())
         if batch:
             batch.pop('token', None)
+            phase = batch['phase']
+            batch.update(can_resume=not busy and phase in ('copy', 'publish', 'rollback'),
+                         can_discard=not busy and phase == 'copy', rollback_available=not busy and phase == 'complete')
         return {'workspace': str(self.store.root.parent), 'tools': str(self.cloud.base.tools),
                 'free_bytes': shutil.disk_usage(self.store.root).free,
-                'busy': bool(self.thread and self.thread.is_alive()), 'batch': batch}
+                'busy': busy, 'batch': batch}
 
     def begin(self, token, import_settings=False, skip_conflicts=False):
         if not self.selection or self.selection[1] != token:
@@ -174,19 +196,19 @@ class Migration:
         batch = {'id': uuid4().hex, 'source': str(source), 'token': token, 'started_at': timestamp(),
                  'phase': 'copy', 'total': preview['new'], 'verified': 0, 'import_settings': import_settings is True}
         (self.root / batch['id']).mkdir()
-        write_json(self.active, batch)
+        self.write_batch(batch)
         self.launch(batch)
         return self.status()
 
     def resume(self):
-        batch = read_json(self.active) if self.active.is_file() else None
+        batch = self.batch()
         if not batch or batch['phase'] in ('complete', 'rolled_back', 'abandoned') or self.status()['busy']:
             raise ValueError('当前没有可继续的迁移。')
         self.launch(batch)
         return self.status()
 
     def discard(self):
-        batch = read_json(self.active) if self.active.is_file() else None
+        batch = self.batch()
         if not batch or batch['phase'] != 'copy' or self.status()['busy']:
             raise ValueError('当前没有可放弃的复制批次。')
         folder = self.path(batch)
@@ -196,7 +218,7 @@ class Migration:
             shutil.rmtree(staged)
         batch['phase'] = 'abandoned'
         batch.pop('error', None)
-        write_json(self.active, batch)
+        self.write_batch(batch)
         return self.status()
 
     def launch(self, batch):
@@ -230,7 +252,7 @@ class Migration:
             else:
                 message = '迁移暂未完成，请检查源文件、目录权限和可用空间后重试。'
             batch['error'] = message
-            write_json(self.active, batch)
+            self.write_batch(batch)
 
     def stage(self, batch, folder):
         source = Path(batch['source']).resolve(strict=True)
@@ -280,13 +302,13 @@ class Migration:
                 if warnings:
                     report['warnings'][identifier] = warnings
                 batch['verified'] = len(report['imported'])
-                write_json(self.active, batch)
+                self.write_batch(batch)
             if batch['import_settings'] and preview['settings']:
                 shutil.copyfile(within(source, source / self.cloud.path.name), folder / 'source.dpapi')
             report['bytes'] = needed
             write_json(folder / 'report.json', report)
             batch['phase'] = 'publish'
-            write_json(self.active, batch)
+            self.write_batch(batch)
 
     def publish(self, batch, folder):
         report = read_json(folder / 'report.json')
@@ -317,10 +339,10 @@ class Migration:
         report['finished_at'] = timestamp()
         write_json(folder / 'report.json', report)
         batch.update(phase='complete', report=report)
-        write_json(self.active, batch)
+        self.write_batch(batch)
 
     def rollback(self):
-        batch = read_json(self.active) if self.active.is_file() else None
+        batch = self.batch()
         if not batch or batch['phase'] != 'complete' or self.status()['busy']:
             raise ValueError('当前没有可撤销的已完成迁移。')
         with self.queue_lock, self.store.connection() as db:
@@ -329,7 +351,7 @@ class Migration:
                 if current is None or fingerprint(dict(current)) != row['original_hash']:
                     raise ValueError('有已继续生产或修改过的迁移任务。请先备份桌面工作区，再切回旧工作台。')
             batch['phase'] = 'rollback'
-            write_json(self.active, batch)
+            self.write_batch(batch)
             self.finish_rollback(batch, self.path(batch))
         return self.status()
 
@@ -348,4 +370,4 @@ class Migration:
         batch['report']['settings_rollback'] = self.cloud.rollback_migration(folder)
         batch['phase'] = 'rolled_back'
         write_json(folder / 'report.json', batch['report'])
-        write_json(self.active, batch)
+        self.write_batch(batch)

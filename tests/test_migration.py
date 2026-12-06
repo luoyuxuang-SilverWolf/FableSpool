@@ -39,7 +39,7 @@ class MigrationTest(unittest.TestCase):
         scratch = run / '.fixture-outputs'
         scratch.mkdir()
         for name in required_outputs(job['request']):
-            (scratch / name).write_bytes(GLB if name == 'asset.glb' else b'fixture')
+            (scratch / name).write_bytes(GLB if name in ('asset.glb', 'preview.glb') else b'fixture')
         publish_outputs(run, scratch, job)
         scratch.rmdir()
         self.source.update(job['id'], 'completed', 'output', {})
@@ -53,6 +53,20 @@ class MigrationTest(unittest.TestCase):
         scan = self.migration.inspect(self.source.root)
         self.migration.begin(scan['token'], **kwargs)
         return self.wait_for_migration()
+
+    def test_status_exposes_actions_for_interrupted_and_completed_batches(self):
+        self.create()
+        batch = self.begin()
+        self.assertEqual(batch['verified'], 1)
+        self.assertTrue(batch['rollback_available'])
+        self.assertFalse(batch['can_resume'])
+        self.migration.rollback()
+        self.assertFalse(self.migration.status()['batch']['rollback_available'])
+        self.migration.write_batch({'phase': 'copy', 'verified': 0, 'total': 1})
+        interrupted = self.migration.status()['batch']
+        self.assertTrue(interrupted['can_resume'])
+        self.assertTrue(interrupted['can_discard'])
+        self.assertFalse(interrupted['rollback_available'])
 
     def test_running_api_import_is_held_and_resume_preserves_remote_id(self):
         original = self.create('cloud_api')
@@ -141,7 +155,7 @@ class MigrationTest(unittest.TestCase):
         self.complete(job)
         run = self.source.directory(job['id'])
         (run / job['request']['source_views']['front']).unlink()
-        (run / 'asset.glb').write_bytes(b'x' * len(GLB))
+        (run / 'preview.glb').write_bytes(b'x' * len(GLB))
         report = self.begin()['report']
         self.assertEqual(report['warnings'][job['id']], [INPUT_WARNING, ASSET_WARNING])
         self.assertTrue((self.destination.directory(job['id']) / 'migration-invalid-artifacts.json').is_file())

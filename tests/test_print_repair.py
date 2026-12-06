@@ -72,6 +72,17 @@ class PrintRepairTest(unittest.TestCase):
             self.repair.save(self.identifier, revision, 'model.stl', destination)
         self.assertEqual(destination.read_bytes(), b'existing')
 
+    def test_unadopted_project_can_be_backed_up_without_exporting_a_print_version(self):
+        candidate = self.run_candidate()
+        backup = self.root / 'candidate.zip'
+        reply = self.desktop.save_asset('/api/repair/' + self.identifier + '/backup', backup)
+        self.assertEqual(reply['path'], str(backup))
+        with ZipFile(backup) as archive:
+            self.assertIn('candidate/model.stl', archive.namelist())
+            self.assertNotIn('adopted/model.stl', archive.namelist())
+        with self.assertRaisesRegex(ValueError, '当前已采用'):
+            self.repair.save(self.identifier, candidate, 'model.stl', self.root / 'candidate.stl')
+
     def test_reopen_reports_interrupted_operation_with_versions_intact(self):
         revision = self.run_candidate('auto')
         item = self.repair.record(self.identifier)
@@ -87,6 +98,8 @@ class PrintRepairTest(unittest.TestCase):
             event(scratch, 'inspect', '检查网格')
             live = self.desktop.request('/api/repair/' + self.identifier + '/progress')['value']
             self.assertEqual(live['state'], 'running')
+            self.assertEqual(live['stage'], 'inspect')
+            self.assertEqual(live['message'], '检查网格')
             self.assertEqual([row['stage'] for row in live['events']], ['prepare', 'inspect'])
             raise ValueError('样件不可读取')
 

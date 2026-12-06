@@ -8,7 +8,8 @@
 __pycache__/
 /desktop/.build/
 /desktop/node_modules/
+/desktop/frontend/node_modules/
+/desktop/frontend/dist/
 /desktop/src-tauri/engine-payload/
 /desktop/src-tauri/gen/schemas/
 /desktop/src-tauri/target/
-/desktop/ui/vendor/

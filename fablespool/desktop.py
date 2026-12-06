@@ -11,11 +11,12 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
 from time import monotonic
 from contextlib import ExitStack, closing
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .api_errors import ApiError
-from .artifacts import (EXPORT_ROLES, FINAL_STATES, GLB_NAME, MANIFEST, available_artifacts, complete_glb, file_digest,
+from .artifacts import (EXPORT_ROLES, FINAL_STATES, GLB_NAME, MANIFEST, QUAD_FBX, available_artifacts, complete_glb, file_digest,
                         required_outputs)
 from .jobs import SUPPORTED_JOB, SUPPORTED_MODES, JobStore, register_job_filter
 from .exports import save_files
@@ -24,7 +25,8 @@ from .recipes import INCOMPATIBLE, compatible
 
 PROTOCOL_VERSION = 1
 PILOT_RECORD = 'desktop-job.json'
-ARTIFACT_NAMES = {'task.json', 'plan.json', GLB_NAME, MANIFEST, *EXPORT_ROLES}
+ARTIFACT_NAMES = {'task.json', 'plan.json', GLB_NAME, QUAD_FBX, MANIFEST, *EXPORT_ROLES}
+IMPORT_MODELS = ('asset.glb', 'preview.glb', GLB_NAME)
 
 
 def job_id(value):
@@ -52,7 +54,7 @@ class DesktopWorkspace:
     def __init__(self, root):
         root.mkdir(parents=True, exist_ok=True)
         self.root = root.resolve()
-        self.source = None
+        self.selection = (None, [])
 
     def status(self):
         imports = []
@@ -64,7 +66,9 @@ class DesktopWorkspace:
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         imports.sort(key=lambda job: job['created_at'], reverse=True)
-        return {'protocol': PROTOCOL_VERSION, 'imports': imports}
+        source, jobs = self.selection
+        return {'protocol': PROTOCOL_VERSION, 'imports': imports,
+                'source': str(source) if source else None, 'source_jobs': jobs}
 
     def select_source(self, directory):
         root = Path(directory).resolve()
@@ -78,10 +82,10 @@ class DesktopWorkspace:
                 source, files = self.artifacts(root, job)
             except (ValueError, OSError):
                 continue
-            if any(name in files and complete_glb(source / name) for name in ('asset.glb', GLB_NAME)):
+            if any(name in files and complete_glb(source / name) for name in IMPORT_MODELS):
                 jobs.append(describe(job))
-        self.source = root
-        return {'jobs': jobs}
+        self.selection = (root, jobs)
+        return {'source': str(root), 'jobs': jobs}
 
     @staticmethod
     def connect(root):
@@ -105,16 +109,17 @@ class DesktopWorkspace:
 
     def import_job(self, identifier):
         identifier = job_id(identifier)
-        if self.source is None:
+        source_root, _ = self.selection
+        if source_root is None:
             raise ValueError('请先选择旧工作台的数据目录。')
         destination = within(self.root, self.root / identifier)
         if destination.exists():
             return self.imported(identifier)
-        with self.connect(self.source) as db:
+        with self.connect(source_root) as db:
             job = JobStore.record(db.execute('SELECT * FROM jobs WHERE id=? AND ' + SUPPORTED_JOB, (identifier,)).fetchone())
         if not compatible(job['request']):
             raise ValueError(INCOMPATIBLE)
-        source, names = self.artifacts(self.source, job)
+        source, names = self.artifacts(source_root, job)
         if shutil.disk_usage(self.root).free < sum((source / name).stat().st_size for name in names):
             raise ValueError('工作区剩余空间不足，无法复制此任务。')
         with TemporaryDirectory(prefix='.import-', dir=str(self.root)) as scratch:
@@ -130,7 +135,7 @@ class DesktopWorkspace:
                     name = entry['name']
                     if name in staged_names and file_digest(staged / name) != entry['sha256']:
                         raise ValueError('发布资产校验失败：{}。'.format(name))
-            model = next((name for name in ('asset.glb', GLB_NAME) if name in names and complete_glb(staged / name)), None)
+            model = next((name for name in IMPORT_MODELS if name in names and complete_glb(staged / name)), None)
             if model is None:
                 raise ValueError('此任务没有完整的 GLB 模型。')
             record = {**describe(job), 'files': names, 'model': model}
@@ -148,7 +153,7 @@ class DesktopWorkspace:
         names = record['files']
         if record['id'] != identifier or any(name not in ARTIFACT_NAMES for name in names):
             raise ValueError('工作区中的导入记录无效。')
-        if record['model'] not in ('asset.glb', GLB_NAME) or record['model'] not in names:
+        if record['model'] not in IMPORT_MODELS or record['model'] not in names:
             raise ValueError('工作区中的模型引用无效。')
         preview = within(folder, folder / record['model'])
         if not complete_glb(preview):
@@ -187,18 +192,22 @@ def main():
 
                 handlers.update(dict.fromkeys(
                     ('workbench', 'select_tools', 'save_asset', 'export_location', 'configure_export_location',
-                     'repair_import'), unavailable))
+                     'repair_import', 'prepare_update'), unavailable))
             else:
                 session.enter_context(production)
                 handlers.update(workbench=production.request, select_tools=production.select_tools,
                                 save_asset=production.save_asset, open_provider=open_provider,
                                 repair_import=production.repair.add,
                                 export_location=production.exports.current,
-                                configure_export_location=production.exports.configure)
+                                configure_export_location=production.exports.configure,
+                                prepare_update=production.prepare_update)
                 migration = production.migration
-                handlers.update(migration_status=migration.status, migration_scan=migration.inspect,
-                                migration_start=migration.begin, migration_resume=migration.resume,
-                                migration_rollback=migration.rollback, migration_discard=migration.discard)
+                handlers.update(migration_status=migration.status,
+                                migration_scan=partial(migration.perform, migration.inspect),
+                                migration_start=partial(migration.perform, migration.begin),
+                                migration_resume=partial(migration.perform, migration.resume),
+                                migration_rollback=partial(migration.perform, migration.rollback),
+                                migration_discard=partial(migration.perform, migration.discard))
         serve(handlers)
 
 
@@ -212,8 +221,9 @@ class BackgroundOperations:
     def start(self, operation, arguments):
         path = arguments.get('path', '')
         route = path.partition('?')[0]
-        if operation not in ('save_asset', 'save_bundle', 'repair_import') and not (
-                operation == 'workbench' and (route in ('/api/diagnostics', '/api/cloud-settings/test')
+        if operation not in ('save_asset', 'save_bundle', 'repair_import', 'migration_scan', 'migration_start',
+                             'migration_resume', 'migration_rollback', 'migration_discard', 'select_source') and not (
+                operation == 'workbench' and (route in ('/api/diagnostics', '/api/diagnostics/repair', '/api/cloud-settings/test')
                     or route == '/api/repair/from-job'
                     or route.startswith('/api/repair/') and route.endswith(('/analyze', '/apply', '/adopt', '/rollback'))
                     or route.startswith('/api/local-models/') and route.endswith(('/probe', '/smoke')))):
@@ -235,6 +245,12 @@ class BackgroundOperations:
             raise ApiError('无法确认后台操作的结果。请检查任务记录或目标文件。', 'operation_unknown', 404)
         return {'state': 'completed', 'value': future.result()} if future.done() else {'state': 'running'}
 
+    def prepare_update(self):
+        with self.lock:
+            if any(not future.done() for future in self.pending.values()):
+                raise ApiError('有后台操作正在运行，请等操作结束后重试更新。', 'update_workspace_busy', 409)
+            return self.handlers['prepare_update']()
+
 
 def serve(handlers):
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='desktop-operation') as executor:
@@ -248,7 +264,7 @@ def serve(handlers):
                 message = json.loads(line)
                 operation = message['op']
                 request_id = message.get('request_id')
-                result = handlers[operation](**message.get('args', {}))
+                result = operations.prepare_update() if operation == 'prepare_update' else handlers[operation](**message.get('args', {}))
                 reply = {'result': result}
             except ApiError as error:
                 reply = {'error': str(error), 'error_info': error.public()}
@@ -256,7 +272,8 @@ def serve(handlers):
                 error = ApiError('任务或请求不存在。', 'not_found', 404)
                 reply = {'error': str(error), 'error_info': error.public()}
             except (TypeError, AttributeError, ValueError) as error:
-                reply = {'error': str(error) if isinstance(error, ValueError) else '读取任务或处理指令失败。'}
+                message = str(error) if isinstance(error, ValueError) else '读取任务或处理指令失败。'
+                reply = {'error': message, 'error_info': ApiError(message).public()}
             except (OSError, sqlite3.Error):
                 error = ApiError('无法读取或保存文件。请检查数据目录、输出路径和可用空间。', 'engine_io')
                 reply = {'error': str(error), 'error_info': error.public()}
