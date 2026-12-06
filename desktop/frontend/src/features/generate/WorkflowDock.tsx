@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Loader2, Pause } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { desktopCommands, mutateJob, normalizeError, workbenchRequest } from '@/api/tauri';
 import { queryKeys, useAppConfig } from '@/api/queries';
@@ -54,13 +54,14 @@ export function WorkflowDock({
   const pushToast = useLayoutStore((s) => s.pushToast);
   const enabled = usePreferencesStore((s) => s.enabledProviders);
 
-  const [busy, setBusy] = useState<'repair' | 'zip' | 'retry' | null>(null);
+  const [busy, setBusy] = useState<'repair' | 'zip' | 'retry' | 'pause' | null>(null);
   const [sentToRepair, setSentToRepair] = useState(false);
 
   const status = live?.updated_at && live.updated_at > (job.updated_at ?? '') ? live.status : job.status;
   const isCompleted = ['completed', 'awaiting_slice', 'sliced', 'printed'].includes(status);
   const isFailed = status === 'failed' || status === 'blocked';
   const isActive = status === 'queued' || status === 'running';
+  const canPause = job.request.mode === 'local' && status === 'running' && !job.migration?.held;
 
   const completedSet = new Set(live?.completed ?? []);
   const currentStageId = live?.stage ?? job.stage;
@@ -78,6 +79,10 @@ export function WorkflowDock({
     ? '导入待恢复'
     : isFailed
     ? '执行受阻'
+    : status === 'paused'
+    ? '已暂停'
+    : status === 'pausing'
+    ? '正在暂停'
     : status === 'queued'
     ? '排队等待中'
     : stages.find((s) => s.id === currentStageId)?.label ?? currentStageId ?? '运行中';
@@ -115,6 +120,23 @@ export function WorkflowDock({
       }
     } catch (err) {
       pushToast({ kind: 'error', title: '保存失败', detail: normalizeError(err).message });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handlePause = async () => {
+    if (!canPause) return;
+    setBusy('pause');
+    try {
+      const result = await workbenchRequest<JobDetail>(`/api/jobs/${job.id}/pause`, {});
+      qc.setQueryData(queryKeys.jobDetail(result.id), result);
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['jobs'] }),
+        qc.invalidateQueries({ queryKey: queryKeys.jobLive(job.id) }),
+      ]);
+    } catch (error) {
+      pushToast({ kind: 'error', title: '暂停失败', detail: normalizeError(error).message });
     } finally {
       setBusy(null);
     }
@@ -270,6 +292,10 @@ export function WorkflowDock({
           >
               {job.compatibility_error || job.execution_warning || (isFailed
               ? failureReason || '任务执行中断，正在核对详情。'
+              : status === 'paused'
+              ? '已保留完成的阶段。手动恢复后继续执行未完成的阶段。'
+              : status === 'pausing'
+              ? '正在停止当前生成，请等待确认。'
               : sentToRepair
               ? '已送去修复。'
               : isCompleted
@@ -311,7 +337,15 @@ export function WorkflowDock({
             </button>
           )}
 
-          {(isFailed || job.migration?.held) && retryAction && (
+          {(canPause || status === 'pausing') && (
+            <button type="button" disabled={Boolean(busy) || !canPause} onClick={handlePause}
+              className="studio-btn studio-btn-contrast rounded-full px-4 py-1.5 text-xs font-semibold">
+              {status === 'pausing' || busy === 'pause' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Pause className="w-3.5 h-3.5" />}
+              <span>{status === 'pausing' ? '正在暂停' : '暂停任务'}</span>
+            </button>
+          )}
+
+          {(isFailed || status === 'paused' || job.migration?.held) && retryAction && (
             <button
               type="button"
               disabled={Boolean(busy) || !jobActionEnabled(retryAction, enabled)}

@@ -22,7 +22,7 @@ from .recipes import (
 from .repair import repair_job_asset
 
 
-JOB_PATH = re.compile(r'/api/jobs/([a-f0-9]{32})(?:/(retry|mark|clone|print|live|bundle|preview(?:-model)?/[a-z]+|artifacts/[^/]+))?')
+JOB_PATH = re.compile(r'/api/jobs/([a-f0-9]{32})(?:/(retry|pause|mark|clone|print|live|bundle|preview(?:-model)?/[a-z]+|artifacts/[^/]+))?')
 JOB_OPERATION_PATH = re.compile(r'/api/job-operations/([a-f0-9]{32})')
 CLOUD_SETTINGS_PATH = '/api/cloud-settings'
 CLOUD_HISTORY_PATH = CLOUD_SETTINGS_PATH + '/history'
@@ -92,7 +92,7 @@ def job_actions(job, settings, directory, revision):
     regional_blocked = failed and job['stage'] == 'repair' and uses_regional_repair(request)
     feedback = details.get('repair_feedback', {}) if regional_blocked else {}
     can_retry = feedback.get('policy') != REPAIR_POLICY or feedback.get('can_continue')
-    if (held and not warnings or failed and not held) and can_retry:
+    if (held and not warnings or (failed or job['status'] == 'paused') and not held) and can_retry:
         paid = bool(details.get('paid_confirmation_required'))
         retry = {'id': 'retry', 'confirmation': 'paid' if paid else 'import' if held else None}
         if request['mode'] == 'cloud_api':

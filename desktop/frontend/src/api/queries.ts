@@ -36,7 +36,7 @@ export const queryKeys = {
 };
 
 export function isActiveJobStatus(status?: string): boolean {
-  return status === 'queued' || status === 'running';
+  return status === 'queued' || status === 'running' || status === 'pausing';
 }
 
 const FALLBACK_CONFIG: AppConfig = {

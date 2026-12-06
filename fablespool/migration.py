@@ -18,7 +18,7 @@ from .queue_runner import worker_lock
 
 
 ROW = 'id, created_at, updated_at, request, models, status, stage, details, error'
-STATES = {*FINAL_STATES, 'queued', 'running', 'blocked', 'failed'}
+STATES = {*FINAL_STATES, 'queued', 'running', 'blocked', 'failed', 'paused', 'pausing'}
 OWNER = '.fablespool-import.json'
 ASSET_WARNING = '发布资产缺失或未通过校验。'
 INPUT_WARNING = '原始任务快照或参考图缺失或未通过校验。'
@@ -234,7 +234,7 @@ class Migration:
         try:
             with self.queue_lock:
                 with self.store.connection() as db:
-                    active = db.execute("""SELECT 1 FROM jobs WHERE status='running'
+                    active = db.execute("""SELECT 1 FROM jobs WHERE status IN ('running', 'pausing')
                         AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1) LIMIT 1""").fetchone()
                     if active:
                         raise ValueError('桌面端有正在生产的任务，结束后再继续迁移。')

@@ -1,4 +1,4 @@
-# FableSpool v0.3.1 Windows 客户端
+# FableSpool v0.3.2 Windows 客户端
 
 可在本地或 API 模式生成手办与尺寸件，也可导入 STL、OBJ、GLB 或 3MF，预览原件后运行打印检查和修复。 [本地模型配置](../README.md#本地模型服务)
 
@@ -9,7 +9,7 @@
 - **模型服务**管理云端凭据与服务参数，测试连接。
 - **默认模型**选择新建任务的常用模型。
 - **本地模型**管理权重下载、校验和试跑。
-- **内置工具**选择 `tools` 目录，按任务类型检测依赖。可以修复已安装工具的路径、启动受管理的本地服务、校验和补齐权重。外部工具缺失时使用对应的安装说明，再运行检测。
+- **内置工具**按任务类型检测依赖。使用「一键配置（按需下载）」复用已有工具、获取缺少的官方工具包并启动本地服务。Blender 支持自动识别和手动选择。模型权重在「本地模型」页管理。
 - **通用**调整日志跟随、任务启动后的面板切换和 A1 热床网格等工作台偏好。
 - **外观**调整主题、缩放和任务列表位置。
 - **数据**设置导出目录，扫描并迁移旧工作区。
@@ -49,17 +49,17 @@ npm.cmd --prefix desktop run build:installer:local -- -- --locked
 
 ```powershell
 npm.cmd --prefix desktop run build:installer -- -- --locked
-powershell -NoProfile -ExecutionPolicy Bypass -File desktop/release-assets.ps1 -Notes docs/release-v0.3.1.md
+powershell -NoProfile -ExecutionPolicy Bypass -File desktop/release-assets.ps1 -Notes docs/release-v0.3.2.md
 ```
 
-将 `desktop/.build/releases/v0.3.1/` 下的安装包、签名、`latest.json` 和 `SHA256SUMS.txt` 一同附到 `v0.3.1` 草稿。审核附件与升级结果后，将它发布为最新稳定版。后续更新需继续使用同一密钥，并为对应版本生成签名和清单。
+将 `desktop/.build/releases/v0.3.2/` 下的安装包、签名、`latest.json` 和 `SHA256SUMS.txt` 一同附到 `v0.3.2` 草稿。审核附件与升级结果后，将它发布为最新稳定版。后续更新需继续使用同一密钥，并为对应版本生成签名和清单。
 
 ### 首次安装
 
 1. 关闭开发版。将安装包保存到工作区外的普通目录，例如「下载」，从日常 Windows 桌面会话运行安装向导。选择当前账户可写的安装目录，并创建桌面快捷方式。
 2. 通过新快捷方式启动。安装版将任务和设置存放在 `%LOCALAPPDATA%\app.fablespool.desktop`，默认模型保存位置是该目录下的 `exports`。用测试模型确认可以打开保存位置并另存到下载目录。
 3. 如需接续旧任务，先备份开发工作区的 `data/desktop`。在「设置 → 数据」中扫描旧工作区的 `data/desktop/production`，按迁移预览导入任务和产物。同一 Windows 账户可以按需导入加密的云端配置。单独导出的 ZIP 可从原 `data/desktop/exports` 复制到所需目录。
-4. 在「设置 → 内置工具」选择原工作区的 `data/tools` 并运行环境检测。在「设置 → 数据」可调整安装版的默认导出位置。
+4. 在「设置 → 内置工具」运行一键配置。已有便携环境或模型权重时，可先选择原工作区的 `data/tools`。在「设置 → 数据」可调整安装版的默认导出位置。
 
 ### 覆盖升级与回退
 

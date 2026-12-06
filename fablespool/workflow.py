@@ -578,11 +578,16 @@ def local_geometry(settings, job, directory, details, persist, *, destination=No
                 raise WorkflowError('工作流未接入所选的 {} 视图。'.format(view))
             snapshot_text = snapshot_text.replace('"' + marker + '"', json.dumps(comfy_upload(settings.comfy, source)))
             log('参考图已载入本机生成器 · {}'.format(view), .15)
-        reply = json_api(settings.comfy + '/prompt', {'prompt': json.loads(snapshot_text), 'client_id': job['id']}, local=True)
+        pending_id = str(uuid.uuid4())
+        details['comfy_pending_id'] = pending_id
+        persist()
+        reply = json_api(settings.comfy + '/prompt', {'prompt': json.loads(snapshot_text), 'client_id': job['id'],
+                                                     'prompt_id': pending_id}, local=True)
         prompt_id = reply.get('prompt_id')
         if not prompt_id:
             raise WorkflowError('ComfyUI 没有返回任务编号。')
         details['comfy_prompt_id'] = prompt_id
+        details.pop('comfy_pending_id', None)
         persist()
     log('已取得 ComfyUI 任务编号，等待几何生成。', .30)
     for attempt in range(300):
@@ -1646,6 +1651,10 @@ def bind_cloud_credentials(settings, job, directory, provider, attempt):
         write_json(private, {'fingerprint': fingerprint})
 
 
+class TaskPause(BaseException):
+    pass
+
+
 def run_job(settings, store, job, *, lane=None):
     job_id, task, details = job['id'], job['request'], job['details']
     directory = store.directory(job_id)
@@ -1663,7 +1672,8 @@ def run_job(settings, store, job, *, lane=None):
     results = details.setdefault('stage_results', {}) if asset else None
 
     def persist():
-        store.update(job_id, 'running', stage, details)
+        if store.update(job_id, 'running', stage, details) is False and task['mode'] == 'local':
+            raise TaskPause
 
     provider = cloud_provider(task, job['models']) if lane else None
     execution = CloudRun(details, persist, lambda label: event(directory, stage, label + '。')) if provider else None

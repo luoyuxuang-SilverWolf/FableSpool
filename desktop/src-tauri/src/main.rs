@@ -399,6 +399,26 @@ async fn choose_tools(app: AppHandle) -> Result<Option<Value>, Value> {
 }
 
 #[tauri::command]
+async fn choose_blender(app: AppHandle) -> Result<Option<Value>, Value> {
+    run_blocking(move || {
+        let Some(file) = app
+            .dialog()
+            .file()
+            .set_title("选择 Blender 可执行文件")
+            .add_filter("可执行文件", &["exe"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let source = file
+            .into_path()
+            .map_err(|error| ipc_error("invalid_request", &error.to_string()))?;
+        call(&app, "select_blender", json!({ "source": source })).map(Some)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn migration_source(app: AppHandle) -> Result<Option<Value>, Value> {
     run_blocking(move || {
         let Some(folder) = app
@@ -734,6 +754,7 @@ fn main() {
             workbench_request,
             engine_operation_status,
             choose_tools,
+            choose_blender,
             choose_repair_model,
             migration_source,
             migration_action,

@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -7,6 +8,7 @@ from urllib.parse import urlsplit
 
 from .jobs import CLOUD_MODELS, FILE_CLOUD_MODELS, LOCAL_CUSTOM, LOCAL_TRIPOSR
 from .model_catalog import LOCAL_TRIPOSG
+from .tool_install import RUNTIME_DIR
 from .workflow import HUNYUAN_MODELS, WorkflowError, json_api, tool_environment
 
 
@@ -20,17 +22,38 @@ TOOL_GUIDES = {
 
 def tool_candidates(name, tools, *, installed=True):
     executable = {'blender': 'blender', 'freecad': 'FreeCAD'}[name]
-    locations = [Path(path) for var in ('ProgramFiles', 'ProgramW6432', 'LOCALAPPDATA')
+    locations = [Path(path) for var in ('ProgramFiles', 'ProgramW6432', 'ProgramFiles(x86)', 'LOCALAPPDATA')
                  if installed and (path := os.environ.get(var))]
     patterns = (('blender*/blender.exe', 'Blender Foundation/Blender */blender.exe',
-                 'Programs/Blender*/blender.exe') if name == 'blender'
+                 'Programs/Blender*/blender.exe', 'Programs/Blender Foundation/Blender */blender.exe',
+                 'Steam/steamapps/common/Blender/blender.exe', 'WindowsApps/BlenderFoundation.Blender*/blender.exe') if name == 'blender'
                 else ('FreeCAD*/bin/FreeCAD.exe', 'FreeCAD*/FreeCAD.exe', 'Programs/FreeCAD*/bin/FreeCAD.exe'))
     found = {p.resolve() for root in (tools, *locations) for pattern in patterns
              for p in root.glob(pattern) if p.is_file()}
-    for candidate in (shutil.which(executable) if installed else None, tools / (executable + '.exe')):
+    registry_paths = windows_app_paths(executable + '.exe') if installed else ()
+    for candidate in (*registry_paths, shutil.which(executable) if installed else None,
+                      tools / (executable + '.exe'), tools / RUNTIME_DIR / name / (executable + '.exe')):
         if candidate and Path(candidate).is_file():
             found.add(Path(candidate).resolve())
     return sorted(found)
+
+
+def windows_app_paths(executable):
+    if os.name != 'nt':
+        return []
+    import winreg
+    paths = set()
+    app_path = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\\' + executable
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(root, app_path, access=winreg.KEY_READ | view) as key:
+                    value, _ = winreg.QueryValueEx(key, '')
+                    if isinstance(value, str):
+                        paths.add(os.path.expandvars(value.strip().strip('"')))
+            except OSError:
+                continue
+    return sorted(paths)
 
 
 def check(identifier, label, status, message):
@@ -99,11 +122,16 @@ def tool_check(name, configured, variable):
     if not path:
         return check(identifier, name, 'not_executable', '可执行文件不存在，请检查 {}。'.format(variable))
     try:
-        subprocess.run([path, '--version'], check=True, timeout=4, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=tool_environment(),
+        result = subprocess.run([path, '--version'], check=True, timeout=6, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=tool_environment(),
                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     except (OSError, subprocess.SubprocessError):
         return check(identifier, name, 'not_executable', '程序无法启动或版本命令未正常退出。')
+    if identifier == 'blender':
+        version = re.search(rb'^Blender (\d+)\.(\d+)(?:\.(\d+))?', result.stdout, re.MULTILINE)
+        if not version or (int(version[1]), int(version[2])) < (4, 3):
+            return check(identifier, name, 'invalid_config', '请使用 Blender 4.3 或更高版本。')
+        return check(identifier, name, 'ready', 'Blender {} 已验证。'.format(version[0].decode().split(' ', 1)[1]))
     return check(identifier, name, 'ready', '可执行文件能正常启动。')
 
 

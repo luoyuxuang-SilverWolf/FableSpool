@@ -24,9 +24,10 @@ LOCAL_MODELS = tuple(LOCAL_CAPABILITIES)
 SUPPORTED_MODES = ('local', 'cloud_api')
 SUPPORTED_JOB = 'supported_mode(request)'
 PRINT_STATES = {'awaiting_slice': 'sliced', 'sliced': 'printed'}
-ACTIVE_STATES = ('queued', 'running')
+ACTIVE_STATES = ('queued', 'running', 'pausing')
 STATE_LABELS = {
-    'queued': '排队中', 'running': '运行中', 'blocked': '需处理', 'failed': '失败',
+    'queued': '排队中', 'running': '运行中', 'pausing': '正在暂停', 'paused': '已暂停',
+    'blocked': '需处理', 'failed': '失败',
     'import_held': '导入后待恢复', 'incompatible': '版本不兼容',
     'completed': '资产已输出 已完成', 'awaiting_slice': '待切片', 'sliced': '切片通过', 'printed': '试装通过',
 }
@@ -312,17 +313,17 @@ class JobStore:
 
     def has_active(self):
         with self.connection() as db:
-            return db.execute("""SELECT 1 FROM jobs WHERE status IN ('queued', 'running')
+            return db.execute("""SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'pausing')
                 AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1)
                 AND can_execute(request) LIMIT 1""").fetchone() is not None
 
     def page(self, limit, cursor=None, term='', filter_name='all'):
         base = (' FROM jobs LEFT JOIN migrated_jobs ON id=job_id WHERE ' + SUPPORTED_JOB)
-        active = " AND status IN ('queued','running') AND COALESCE(held, 0)=0 AND can_execute(request)"
+        active = " AND status IN ('queued','running','pausing') AND COALESCE(held, 0)=0 AND can_execute(request)"
         filters = {
             'all': '',
             'active': active,
-            'attention': " AND (COALESCE(held,0)=1 OR status IN ('blocked','failed') OR "
+            'attention': " AND (COALESCE(held,0)=1 OR status IN ('blocked','failed','paused') OR "
                          "(status IN ('queued','running') AND NOT can_execute(request)))",
             'done': " AND status IN ('completed','awaiting_slice','sliced','printed')",
             'printable': " AND status IN ('completed','awaiting_slice','sliced','printed') AND current_workflow(request)",
@@ -498,8 +499,46 @@ class JobStore:
         if status != 'running':
             close_run_clock(details, now)
         with self.connection() as db:
-            db.execute('UPDATE jobs SET status=?, stage=?, details=?, error=?, updated_at=? WHERE id=?', (
+            changed = db.execute("""UPDATE jobs SET status=?, stage=?, details=?, error=?, updated_at=?
+                WHERE id=? AND status NOT IN ('pausing', 'paused')""", (
                 status, stage, json.dumps(details), error, now, job_id))
+            return changed.rowcount == 1
+
+    def request_pause(self, job_id):
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM jobs WHERE id=? AND ' + SUPPORTED_JOB, (job_id,)).fetchone()
+            job = self.record(row)
+            held = db.execute('SELECT 1 FROM migrated_jobs WHERE job_id=? AND held=1', (job_id,)).fetchone()
+            if (held or job['request']['mode'] != 'local' or not compatible(job['request'])
+                    or job['status'] not in ('running', 'pausing', 'paused')):
+                raise ApiError('只有运行中的本地任务可以暂停。', 'pause_unavailable', 409)
+            if job['status'] == 'running':
+                now = timestamp()
+                details = job['details']
+                close_run_clock(details, now)
+                db.execute("UPDATE jobs SET status='pausing', details=?, error=NULL, updated_at=? WHERE id=?",
+                           (json.dumps(details), now, job_id))
+        return self.get(job_id)
+
+    def next_pause(self):
+        with self.connection() as db:
+            row = db.execute("""SELECT * FROM jobs WHERE status='pausing'
+                AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1)
+                ORDER BY updated_at LIMIT 1""").fetchone()
+            return self.record(row) if row is not None else None
+
+    def finish_pause(self, job, error=None):
+        details = job['details']
+        if not error:
+            for entry in (details, *details.get('precision_candidates', {}).values()):
+                if isinstance(entry, dict):
+                    entry.pop('comfy_prompt_id', None)
+                    entry.pop('comfy_pending_id', None)
+        with self.connection() as db:
+            db.execute("""UPDATE jobs SET status=?, details=?, error=?, updated_at=?
+                WHERE id=? AND status='pausing'""", ('pausing' if error else 'paused',
+                json.dumps(details), error, timestamp(), job['id']))
 
     def retry(self, job_id, allow_paid=False, *, activate_import=False, cloud_confirmed=False, operation=None):
         with self.connection() as db:
@@ -522,10 +561,12 @@ class JobStore:
                     raise ApiError('此记录缺少恢复所需文件，可继续查看已有资产。', 'missing_recovery_files')
                 if job['request']['mode'] != 'local' and not cloud_confirmed:
                     raise ValueError('恢复 API 任务前请确认原任务配置及可能产生的费用。')
-            elif job['status'] not in ('blocked', 'failed'):
+            elif job['status'] == 'pausing':
+                raise ApiError('任务正在停止，确认暂停后可以恢复。', 'pause_in_progress', 409)
+            elif job['status'] not in ('paused', 'blocked', 'failed'):
                 raise ValueError('只有暂停或失败的任务可以恢复。')
             details = job['details']
-            if job['stage'] == 'repair' and uses_regional_repair(job['request']):
+            if job['status'] != 'paused' and job['stage'] == 'repair' and uses_regional_repair(job['request']):
                 feedback = details.get('repair_feedback', {})
                 if feedback.get('policy') == REPAIR_POLICY:
                     if not feedback.get('can_continue'):

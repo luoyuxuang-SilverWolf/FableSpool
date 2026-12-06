@@ -4,6 +4,7 @@ import json
 import os
 import socket
 import sqlite3
+import subprocess
 import webbrowser
 from contextlib import ExitStack, closing
 from copy import copy
@@ -20,12 +21,15 @@ from .diagnostics import TOOL_GUIDES, diagnose, tool_candidates, tool_check
 from .exports import ExportLocation, save_files
 from .jobs import FILE_CLOUD_MODELS, FILE_MODEL_FIELDS, JobStore
 from .model_catalog import LOCAL_CAPABILITIES, needs_comfy
+from .local_task import cancel_comfy, run_local_process
 from .local_services import DESKTOP_COMFY_PORT, OLLAMA_ADDRESS, local_services, managed_service_files
 from .migration import Migration
 from .model_files import MODEL_FILES
+from .progress import event
 from .repair import REPAIR_FILES, REPAIR_PROJECT, RepairWorkspace
 from .queue_runner import process_jobs, worker_lock
 from .recipes import INCOMPATIBLE, compatible
+from .tool_install import COMFY_PACKAGES, install_tool, supported as can_install_tools
 from .workbench import CLOUD_SETTINGS_PATH, JOB_PATH, LOCAL_MODEL_ACTION, Workbench, can_bundle, job_asset
 from .workflow import Settings, WorkflowError, json_api
 
@@ -66,6 +70,8 @@ class DesktopProduction:
         self.launches = {}
         self.lock = Lock()
         self.repair_environment_lock = Lock()
+        self.install_tools_lock = Lock()
+        self.tool_install_progress = None
         self.migration = Migration(self.store, self.cloud, self.lock)
         self.stop = Event()
         self.runtime_file = self.store.root / 'runtime-preferences.json'
@@ -152,10 +158,12 @@ class DesktopProduction:
                 tool_candidates(name, tools, installed=False) for name in ('blender', 'freecad')):
             raise ValueError('请选择包含 Blender、Ollama、ComfyUI 或 TripoSR 的 tools 文件夹。')
         with self.lock, self.workbench.local_models.lock:
+            if self.install_tools_lock.locked():
+                raise ValueError('请等待工具安装结束，再更换工具目录。')
             if self.workbench.local_models.busy():
                 raise ValueError('请暂停本地模型下载，再更换工具目录。')
             with self.store.connection() as db:
-                if db.execute("""SELECT 1 FROM jobs WHERE status IN ('queued', 'running')
+                if db.execute("""SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'pausing')
                     AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1)
                     AND can_execute(request) LIMIT 1""").fetchone():
                     raise ValueError('请等待当前生产队列结束，再更换工具目录。')
@@ -173,7 +181,8 @@ class DesktopProduction:
                     self.cloud.base = settings
             return {'path': str(tools)}
 
-    def start_services(self, mode, kind, cloud_model=None, *, local_model=None, only=None, wait=False, wait_limit=90):
+    def start_services(self, mode, kind, cloud_model=None, *, local_model=None, only=None, wait=False,
+                       wait_limit=90, should_stop=None):
         needed = []
         if mode == 'local' or cloud_model in FILE_CLOUD_MODELS:
             needed.append('ollama')
@@ -195,6 +204,8 @@ class DesktopProduction:
         if wait:
             for port, process, started in launches:
                 while not self.stop.is_set() and process.poll() is None and monotonic() - started < wait_limit:
+                    if should_stop and should_stop():
+                        return
                     try:
                         with socket.create_connection(('127.0.0.1', port), timeout=.35):
                             break
@@ -221,8 +232,14 @@ class DesktopProduction:
             if name in ('blender', 'freecad'):
                 candidates = [str(path) for path in tool_candidates(name, settings.tools)
                               if str(path) != getattr(settings, name)]
+                if name == 'blender':
+                    candidates = [path for path in candidates if tool_check(name, path, '')['status'] == 'ready']
                 if candidates:
                     check.update(repair_action=name, candidates=candidates)
+                    if name == 'blender':
+                        check['repair_label'] = '自动配置' if len(candidates) == 1 else '配置选中版本'
+                elif name == 'blender' and can_install_tools():
+                    check.update(repair_action='install_blender', repair_label='下载 Blender')
             if name == 'ollama_model' and settings.ollama == OLLAMA_ADDRESS:
                 check['repair_action'] = name
             if name in ('ollama', 'comfy') and state == 'unreachable':
@@ -231,6 +248,8 @@ class DesktopProduction:
                 if missing:
                     check.update(status='missing_config', message='工具目录中缺少 {}。请选择正确目录或查看安装说明。'.format(
                         missing.relative_to(settings.tools)))
+                    if can_install_tools():
+                        check.update(repair_action='install_' + name, repair_label='下载并配置')
                 elif files:
                     previous = self.launches.get(name)
                     if previous and previous[0].poll() is None:
@@ -274,22 +293,60 @@ class DesktopProduction:
         with self.lock:
             settings = self.cloud.base
             matches = [str(path) for path in tool_candidates(name, settings.tools) if str(path) != getattr(settings, name)]
+            if name == 'blender':
+                matches = [path for path in matches if tool_check(name, path, '')['status'] == 'ready']
             if requested is not None:
                 if requested not in matches:
                     raise ValueError('工具候选路径已变化，请重新检测。')
                 matches = [requested]
             if len(matches) > 1:
                 raise ValueError('找到多个候选工具，请选择要使用的路径。')
-            if matches and tool_check(name, matches[0], '')['status'] == 'ready':
-                write_json(self.tool_paths_file, {**self.tool_paths(), name: matches[0]})
-                updated = copy(settings)
-                setattr(updated, name, matches[0])
-                with self.cloud.lock:
-                    self.cloud.base = updated
+            if matches:
+                self.save_tool_path(name, Path(matches[0]))
                 return
         raise ValueError('未找到可以启动的工具。请选择正确的 tools 目录或查看安装说明。')
 
-    def repair_environment(self, target, actions, candidates):
+    def save_tool_path(self, name, path):
+        status = tool_check(name, str(path), '')
+        if status['status'] != 'ready':
+            raise ValueError(status['message'])
+        write_json(self.tool_paths_file, {**self.tool_paths(), name: str(path)})
+        with self.cloud.lock:
+            updated = copy(self.cloud.base)
+            setattr(updated, name, str(path))
+            self.cloud.base = updated
+
+    def select_blender(self, source):
+        path = Path(source).resolve(strict=True)
+        if path.name.lower() != 'blender.exe' or not path.is_file():
+            raise ValueError('请选择安装目录内的 blender.exe。')
+        with self.lock:
+            self.save_tool_path('blender', path)
+        return {'path': str(path)}
+
+    def download_tool(self, name, target, comfy_package):
+        with self.lock:
+            if not self.install_tools_lock.acquire(blocking=False):
+                raise ValueError('已有工具正在安装，请等待安装完成。')
+            tools = self.cloud.base.tools
+        def progress(phase, downloaded, total):
+            self.tool_install_progress = {'tool': name, 'phase': phase, 'downloaded': downloaded, 'total': total}
+
+        try:
+            progress('checking', 0, 0)
+            path = install_tool(tools, name, comfy_package, progress=progress)
+            progress('configuring', 0, 0)
+            if name == 'blender':
+                self.select_blender(path / 'blender.exe')
+            else:
+                self.start_services(*target[:3], local_model=target[3], only=name, wait=True, wait_limit=25)
+        finally:
+            self.tool_install_progress = None
+            self.install_tools_lock.release()
+
+    def repair_environment(self, target, actions, candidates, comfy_package='nvidia_cu126'):
+        if not isinstance(comfy_package, str) or comfy_package not in COMFY_PACKAGES:
+            raise ValueError('请选择支持的 ComfyUI 工具包。')
         if not isinstance(actions, list) or not actions or len(actions) > 8 or any(not isinstance(item, str) for item in actions):
             raise ValueError('请选择检查结果中的修复项。')
         if not isinstance(candidates, dict) or any(key not in ('blender', 'freecad') or not isinstance(value, str)
@@ -306,6 +363,8 @@ class DesktopProduction:
                 try:
                     if action == 'tools':
                         self.select_tools(self.cloud.base.tools)
+                    elif action in ('install_blender', 'install_ollama', 'install_comfy'):
+                        self.download_tool(action[8:], target, comfy_package)
                     elif action in ('freecad', 'blender'):
                         self.repair_tool(action, candidates.get(action))
                     elif action in ('ollama', 'comfy'):
@@ -319,7 +378,8 @@ class DesktopProduction:
                         identifier = target[3] or settings.default_local_model
                         self.workbench.local_models.request(settings, identifier, 'repair', {})
                 except (OSError, ValueError, WorkflowError) as error:
-                    failures[action] = str(error) if isinstance(error, ValueError) else '修复未完成。请检查网络、磁盘空间或服务状态。'
+                    check_id = action.removeprefix('install_')
+                    failures[check_id] = str(error) if isinstance(error, ValueError) else '修复未完成。请检查网络、磁盘空间或服务状态。'
                 result = self.environment(*target)
             result['repair_errors'] = failures
             return result
@@ -327,8 +387,9 @@ class DesktopProduction:
             self.repair_environment_lock.release()
 
     def make_worker(self, lane):
+        local_controls = {'execute_local': run_local_process, 'finish_pause': self.finish_pause} if lane == 'local' else {}
         return Thread(target=process_jobs, args=(self.store, self.cloud.base, self.stop, self.cloud),
-                      kwargs={'lane': lane, 'prepare': self.prepare_job, 'lock': self.lock}, daemon=True)
+                      kwargs={'lane': lane, 'prepare': self.prepare_job, 'lock': self.lock, **local_controls}, daemon=True)
 
     def prepare_job(self, job, lane):
         request = job['request']
@@ -337,14 +398,44 @@ class DesktopProduction:
         cloud_model = next((model for model, provider in FILE_CLOUD_MODELS.items()
                             if provider + '_model' in job['models']), None) if job['models'].keys() & FILE_MODEL_FIELDS else None
         self.start_services(request['mode'], request['kind'], cloud_model,
-                            local_model=job['models'].get('local_model'), wait=True)
+                            local_model=job['models'].get('local_model'), wait=True,
+                            should_stop=lambda: self.store.get(job['id'])['status'] == 'pausing')
+
+    def stop_owned_comfy(self):
+        with self.lock:
+            previous = self.launches.get('comfy')
+            if not previous:
+                return False
+            process, _ = previous
+            if process.poll() is not None:
+                return False
+            if os.name == 'nt':
+                taskkill = Path(os.environ['SystemRoot']) / 'System32/taskkill.exe'
+                subprocess.run([str(taskkill), '/PID', str(process.pid), '/T', '/F'],
+                               check=False, timeout=4, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+            else:
+                process.kill()
+            process.wait(timeout=3)
+            self.launches.pop('comfy', None)
+            return True
+
+    def finish_pause(self, job):
+        try:
+            cancel_comfy(self.cloud.base, job, self.stop_owned_comfy)
+        except (OSError, subprocess.SubprocessError, ValueError, WorkflowError, KeyError):
+            self.store.finish_pause(job, '正在等待本地生成器停止；确认后可恢复任务。')
+            self.stop.wait(2)
+            return
+        self.store.finish_pause(job)
+        event(self.store.directory(job['id']), job['stage'], '已暂停任务。恢复时将继续未完成的阶段。')
 
     def workers_online(self):
         return self.worker.is_alive() and self.cloud_worker.is_alive()
 
     def prepare_update(self):
         with self.lock, self.workbench.local_models.lock, self.store.connection() as db:
-            running = db.execute("SELECT 1 FROM jobs WHERE status='running' AND can_execute(request) LIMIT 1").fetchone()
+            running = db.execute("SELECT 1 FROM jobs WHERE status IN ('running', 'pausing') AND can_execute(request) LIMIT 1").fetchone()
             if running or self.repair.lock.locked() or self.workbench.local_models.busy() or (
                     self.migration.thread and self.migration.thread.is_alive()):
                 raise ApiError('生成、修复、迁移或模型下载正在运行。请等操作结束再开始更新。', 'update_workspace_busy', 409)
@@ -383,6 +474,12 @@ class DesktopProduction:
             limit = 8192 if target.path.startswith(CLOUD_SETTINGS_PATH) else 29 * 1024 * 1024
             if len(json.dumps(body, ensure_ascii=False).encode('utf-8')) > limit:
                 raise ValueError('请求数据超过容量上限。')
+        if match and match[2] == 'pause' and isinstance(body, dict):
+            job = self.store.request_pause(match[1])
+            value = self.workbench.view(job, related=True)
+            assets = {}
+            self.add_published_media(assets, value)
+            return {'value': value, 'assets': assets}
         if target.path == '/api/runtime/preferences' and body is not None:
             if not isinstance(body, dict) or type(body.get('keep_awake')) is not bool:
                 raise ValueError('无效的系统休眠设置。')
@@ -408,6 +505,8 @@ class DesktopProduction:
                 else:
                     value = self.repair.change(identifier, action, body)
                 return {'value': value, 'assets': {}}
+        if target.path == '/api/diagnostics/tool-install' and body is None:
+            return {'value': self.tool_install_progress, 'assets': {}}
         if target.path in ('/api/diagnostics', '/api/diagnostics/repair'):
             query = parse_qs(target.query, max_num_fields=8)
             scenario = tuple(query.get(key, [default])[0] for key, default in (
@@ -415,7 +514,9 @@ class DesktopProduction:
             if target.path == '/api/diagnostics' and body is None:
                 return {'value': self.environment(*scenario), 'assets': {}}
             if target.path == '/api/diagnostics/repair' and isinstance(body, dict):
-                return {'value': self.repair_environment(scenario, body.get('actions'), body.get('candidates', {})), 'assets': {}}
+                value = self.repair_environment(scenario, body.get('actions'), body.get('candidates', {}),
+                                                body.get('comfy_package', 'nvidia_cu126'))
+                return {'value': value, 'assets': {}}
             raise ValueError('无效的环境检查请求。')
         model_action = LOCAL_MODEL_ACTION.fullmatch(target.path)
         if body is not None and model_action and model_action[2] in ('probe', 'smoke') and model_action[1] in LOCAL_CAPABILITIES:

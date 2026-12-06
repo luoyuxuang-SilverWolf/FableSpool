@@ -6,12 +6,12 @@
 
 **面向 Windows x64 的开源桌面应用，用于从参考图生成 3D 模型、创建参数化零件，并在切片前检查和修复网格。**
 
-[![Latest Release](https://img.shields.io/github/v/release/luoyuxuang-SilverWolf/FableSpool?style=flat-square&label=Release&color=0969da)](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/tag/v0.3.1)
+[![Latest Release](https://img.shields.io/github/v/release/luoyuxuang-SilverWolf/FableSpool?style=flat-square&label=Release&color=0969da)](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/latest)
 [![Windows Build](https://img.shields.io/github/actions/workflow/status/luoyuxuang-SilverWolf/FableSpool/windows.yml?branch=main&style=flat-square&label=Windows%20Build)](https://github.com/luoyuxuang-SilverWolf/FableSpool/actions/workflows/windows.yml)
 ![Platform Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D4?style=flat-square)
 [![MIT License](https://img.shields.io/badge/License-MIT-2ea043?style=flat-square)](LICENSE)
 
-[**下载 Windows x64 安装包 (v0.3.1)**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.1/FableSpool_0.3.1_x64-setup.exe) · [**GitHub Release**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/tag/v0.3.1) · [**SHA-256 校验清单**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.1/SHA256SUMS.txt) · [**MIT 许可证**](LICENSE) · [**第三方许可说明**](THIRD_PARTY_NOTICES.md)
+[**下载 Windows x64 安装包 (v0.3.2)**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.2/FableSpool_0.3.2_x64-setup.exe) · [**GitHub Release**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/latest) · [**SHA-256 校验清单**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.2/SHA256SUMS.txt) · [**MIT 许可证**](LICENSE) · [**第三方许可说明**](THIRD_PARTY_NOTICES.md)
 
 <br />
 
@@ -49,20 +49,19 @@ FableSpool 在同一客户端顶部集成 **「模型生成」** 与 **「3D 打
 ## 安装与首次运行
 
 1. **下载并运行安装包**
-   前往 [v0.3.1 Release](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/tag/v0.3.1) 下载 [`FableSpool_0.3.1_x64-setup.exe`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.1/FableSpool_0.3.1_x64-setup.exe)（Windows x64 NSIS 安装包，约 67.8 MiB，内置桌面界面、Python 生产引擎与 CPU 几何运行时）。可对照 [`SHA256SUMS.txt`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.1/SHA256SUMS.txt) 核验安装包 SHA-256：
-   `2a2c30fea4e5e77cbfc917c37abaac0f6d4df8a76c774b0a9193444e0b0cff9e`
+   前往 [v0.3.2 Release](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/tag/v0.3.2) 下载 [`FableSpool_0.3.2_x64-setup.exe`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.2/FableSpool_0.3.2_x64-setup.exe)（Windows x64 NSIS 安装包，约 67.8 MiB，内置桌面界面、Python 生产引擎与 CPU 几何运行时）。可对照 [`SHA256SUMS.txt`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.2/SHA256SUMS.txt) 核验安装包 SHA-256。
 2. **关联工具目录并运行环境检测**
-   按上表准备所需外部软件后，打开应用进入 **「设置 → 内置工具」**，选择本机 `tools` 目录并按拟使用的模式运行环境检测。诊断页可直接重定位已安装工具路径、启动受管理的本地服务、拉取 `qwen2.5:3b` 规划模型、下载/续传并校验混元权重（SHA-256），或在缺少软件时打开官方安装指引。
+   打开 **「设置 → 内置工具」**，选择已有的 `tools` 目录或使用应用默认目录。按拟使用的模式运行环境检测，再点击 **「一键配置（按需下载）」** 复用或安装 Ollama、ComfyUI 和 Blender。可在诊断页重定位工具路径、启动本地服务或拉取 `qwen2.5:3b` 规划模型。混元权重在「本地模型」中下载、续传和校验，FreeCAD 按需手动配置。
 3. **离线运行与本地数据存储**
    本地模型权重与外部工具就绪后，本地生成和网格修复流程可**完全断网执行**（仅首次下载权重、主动调用云端 API 及检查更新时需联网）。正式安装版数据目录为 `%LOCALAPPDATA%\app.fablespool.desktop`（默认导出至其下 `exports/`），保存的云端 API 凭据通过当前 Windows 账户 DPAPI 加密。
 
 ### 应用内版本更新与旧版升级
 
 > [!IMPORTANT]
-> **v0.3.0 及更早版本升级提示：** 请在生成、修复与导出任务全部结束后退出旧版，先手动下载 `v0.3.1` 安装包执行**一次覆盖安装**（安装向导检测到旧版时选择保留现有目录、请勿卸载）。升级到 `v0.3.1` 后即可使用内置更新入口。完整迁移与回退步骤见 [Windows 客户端文档](desktop/README.md#覆盖升级与回退)。
+> **v0.3.0 及更早版本升级提示：** 请在生成、修复与导出任务全部结束后退出旧版，手动下载最新稳定版安装包执行**一次覆盖安装**（安装向导检测到旧版时选择保留现有目录、请勿卸载）。`v0.3.1` 及以后版本可使用内置更新入口。完整迁移与回退步骤见 [Windows 客户端文档](desktop/README.md#覆盖升级与回退)。
 
 - **应用内检查与安全覆盖安装**：正式安装版启动后自动检查 GitHub 稳定版，也可在 **「设置 → 关于与更新」** 手动检查。点击 **「开始更新」** 后，客户端会下载安装包、校验版本与签名，并在确认无运行中任务或后台操作后暂停调度、备份 SQLite 任务库、关闭引擎并执行覆盖安装。
-- **签名机制说明**：`v0.3.1` 已配置并强制校验 **Tauri 应用内更新签名**（`.sig` 与 [`latest.json`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/latest/download/latest.json) 绑定）；**Windows Authenticode 发布者代码签名证书**当前暂缓配置，Windows 首次运行安装程序时可能显示 [SmartScreen 提示](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)，受管企业设备可能受执行策略限制。
+- **签名机制说明**：从 `v0.3.1` 起强制校验 **Tauri 应用内更新签名**（`.sig` 与 [`latest.json`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/latest/download/latest.json) 绑定）；**Windows Authenticode 发布者代码签名证书**当前暂缓配置，Windows 首次运行安装程序时可能显示 [SmartScreen 提示](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation)，受管企业设备可能受执行策略限制。
 
 ---
 
@@ -164,6 +163,8 @@ $env:FABLE_FREECAD = 'C:\path\to\FreeCAD.exe'
 ---
 
 ## 验证状态
+
+[`v0.3.2` 发布说明](docs/release-v0.3.2.md)记录了本地环境配置和任务暂停的改动。该版本通过了 117 项后端测试和 3 项前端测试。已从安装包解出的引擎验证旧任务读取、Blender 路径选择、受控本地规划任务暂停与恢复，以及更新前任务库备份。
 
 以下为 `v0.3.1`（标签 [`v0.3.1`](https://github.com/luoyuxuang-SilverWolf/FableSpool/tree/v0.3.1)）已完成的软件验收证据与当前待验证边界：
 

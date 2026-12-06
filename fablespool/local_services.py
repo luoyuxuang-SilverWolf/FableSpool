@@ -1,11 +1,16 @@
 """Launch the portable local providers when FableSpool owns their ports."""
 
+import os
+import shutil
 import socket
 import subprocess
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 
 from .artifacts import write_json
+from .diagnostics import windows_app_paths
+from .tool_install import REQUIRED_FILES, RUNTIME_DIR, ready
 from .workflow import WORKERS, tool_environment
 
 
@@ -15,11 +20,22 @@ COMFY_PORTS = {'http://127.0.0.1:{}'.format(port): port for port in (8188, DESKT
 
 
 def managed_service_files(settings, name):
+    tools = settings.tools
+    managed = tools / RUNTIME_DIR / name
     if name == 'ollama' and settings.ollama == OLLAMA_ADDRESS:
-        return (settings.tools / 'ollama/ollama.exe',)
+        folder = tools / 'ollama'
+        for candidate in (folder, managed):
+            if ready(candidate, name):
+                return (candidate / 'ollama.exe',)
+        paths = [shutil.which('ollama'), *windows_app_paths('ollama.exe')]
+        if local := os.environ.get('LOCALAPPDATA'):
+            paths.append(Path(local) / 'Programs/Ollama/ollama.exe')
+        return (next((Path(path).absolute() for path in paths if path and Path(path).is_file()),
+                     folder / 'ollama.exe'),)
     if name == 'comfy' and settings.comfy in COMFY_PORTS:
-        portable = settings.tools / 'ComfyUI_windows_portable'
-        return portable / 'python_embeded/python.exe', portable / 'ComfyUI/main.py'
+        portable = tools / 'ComfyUI_windows_portable'
+        root = managed if not ready(portable, name) and ready(managed, name) else portable
+        return tuple(root / path for path in REQUIRED_FILES[name])
     return ()
 
 
@@ -51,28 +67,31 @@ def local_services(settings, logs=None, *, planning=True, geometry=True):
     processes = []
     try:
         if planning and settings.ollama == OLLAMA_ADDRESS:
-            ollama = tools / 'ollama'
+            executable, = managed_service_files(settings, 'ollama')
+            overrides = {'OLLAMA_HOST': '127.0.0.1:11434', 'OLLAMA_NO_CLOUD': '1'}
+            models = tools / 'ollama/models'
+            if models.is_dir() or executable.is_relative_to(tools):
+                overrides['OLLAMA_MODELS'] = str(models)
             processes.append(start_local_service(
-                ollama / 'ollama.exe', ['serve'], ollama, 11434, logs / 'ollama.log',
-                {'OLLAMA_HOST': '127.0.0.1:11434', 'OLLAMA_MODELS': str(ollama / 'models'),
-                 'OLLAMA_NO_CLOUD': '1'},
-            ))
+                executable, ['serve'], executable.parent, 11434, logs / 'ollama.log', overrides))
         port = COMFY_PORTS.get(settings.comfy)
         if geometry and port:
-            portable = tools / 'ComfyUI_windows_portable'
-            comfy = portable / 'ComfyUI'
-            if (comfy / 'main.py').is_file():
+            python, script = managed_service_files(settings, 'comfy')
+            comfy = script.parent
+            if python.is_file() and script.is_file():
                 try:
                     runtime = (logs / 'comfy-runtime').absolute()
                     paths = {name: runtime / name for name in ('input', 'output', 'temp', 'user')}
                     for path in paths.values():
                         path.mkdir(parents=True, exist_ok=True)
                     nodes = runtime / 'extra-paths.json'
-                    write_json(nodes, {'FableSpool': {'base_path': str(WORKERS), 'custom_nodes': 'comfy_nodes'}})
+                    write_json(nodes, {'FableSpool': {'base_path': str(WORKERS), 'custom_nodes': 'comfy_nodes'},
+                                       'FableSpoolModels': {'base_path': str(tools / 'ComfyUI_windows_portable/ComfyUI'),
+                                                           'checkpoints': 'models/checkpoints'}})
                     directory_args = [arg for name, path in paths.items() for arg in ('--' + name + '-directory', str(path))]
                     processes.append(start_local_service(
-                        portable / 'python_embeded' / 'python.exe',
-                        ['-s', str(comfy / 'main.py'), '--listen', '127.0.0.1', '--port', str(port),
+                        python,
+                        ['-s', str(script), '--listen', '127.0.0.1', '--port', str(port),
                          '--lowvram', '--cache-none', '--disable-auto-launch', '--disable-all-custom-nodes', '--offline',
                          '--whitelist-custom-nodes', 'FableSpoolGeometry', '--extra-model-paths-config', str(nodes),
                          *directory_args],

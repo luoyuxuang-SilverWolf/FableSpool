@@ -324,6 +324,10 @@ export const desktopCommands = {
     return await invokeTauri<{ path: string } | null>('choose_tools');
   },
 
+  async chooseBlender() {
+    return await invokeTauri<{ path: string } | null>('choose_blender');
+  },
+
   async openProvider(url: string): Promise<void> {
     await invokeTauri<void>('open_provider', { url });
   },

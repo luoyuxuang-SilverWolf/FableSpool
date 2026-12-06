@@ -7,7 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from fablespool.diagnostics import diagnose
+from fablespool.diagnostics import diagnose, tool_check
 from fablespool.workflow import HUNYUAN_CHECKPOINT, Settings, WorkflowError, fetch
 
 
@@ -41,7 +41,8 @@ class EnvironmentTest(unittest.TestCase):
                     return {'ImageOnlyCheckpointLoader': {'input': {'required': {'ckpt_name': [[HUNYUAN_CHECKPOINT]]}}}}
                 return {'system': {}}
 
-            with patch('fablespool.diagnostics.json_api', side_effect=reply):
+            with patch('fablespool.diagnostics.json_api', side_effect=reply), \
+                    patch('fablespool.diagnostics.subprocess.run', return_value=SimpleNamespace(stdout=b'Blender 4.5.16\n')):
                 results = diagnose(settings, 'local', 'figurine')['checks']
             self.assertEqual([item['status'] for item in results], ['ready'] * 6)
 
@@ -70,6 +71,10 @@ class EnvironmentTest(unittest.TestCase):
         self.assertEqual(statuses['dashscope'], 'configured')
         self.assertEqual(statuses['tencent'], 'missing_dependency')
         self.assertNotIn('test-only-', json.dumps(result))
+
+    def test_blender_version_rejects_an_outdated_installation(self):
+        with patch('fablespool.diagnostics.subprocess.run', return_value=SimpleNamespace(stdout=b'Blender 4.2.0\n')):
+            self.assertEqual(tool_check('Blender', sys.executable, 'FABLE_BLENDER')['status'], 'invalid_config')
 
     def test_truncated_http_download_is_reported_as_interrupted(self):
         response = io.BytesIO(b'incomplete')

@@ -7,8 +7,13 @@ from .progress import event
 from .workflow import run_job
 
 
-def process_jobs(store, settings, stop, cloud=None, *, lane, prepare=None, lock=None):
+def process_jobs(store, settings, stop, cloud=None, *, lane, prepare=None, lock=None,
+                 execute_local=None, finish_pause=None):
     while not stop.is_set():
+        if finish_pause and (paused := store.next_pause()):
+            finish_pause(paused)
+            stop.wait(.2)
+            continue
         if lock:
             with lock:
                 if stop.is_set():
@@ -22,8 +27,12 @@ def process_jobs(store, settings, stop, cloud=None, *, lane, prepare=None, lock=
         try:
             if prepare:
                 prepare(job, lane)
-            if not stop.is_set():
-                run_job(cloud.effective() if cloud else settings, store, job, lane=lane)
+            if not stop.is_set() and store.get(job['id'])['status'] == 'running':
+                effective = cloud.effective() if cloud else settings
+                if execute_local and job['request']['mode'] == 'local':
+                    execute_local(effective, store, job, stop)
+                else:
+                    run_job(effective, store, job, lane=lane)
         except Exception as exc:
             job = store.get(job['id'])
             if job['status'] in ('running', 'queued'):

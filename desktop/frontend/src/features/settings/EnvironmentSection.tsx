@@ -11,6 +11,16 @@ import type { DiagnosticsResponse, ExecutionMode, TaskKind } from '@/types/api';
 import { useGenerationModels } from '@/features/generate/generationModels';
 import { useGenerateDraftStore } from '@/stores/generateDraft';
 
+interface ToolInstallProgress {
+  tool: 'ollama' | 'comfy' | 'blender';
+  phase: 'checking' | 'downloading' | 'unpacking' | 'configuring';
+  downloaded: number;
+  total: number;
+}
+
+const TOOL_NAMES = { ollama: 'Ollama', comfy: 'ComfyUI', blender: 'Blender' };
+const INSTALL_PHASE = { checking: '核对下载信息', downloading: '下载中', unpacking: '解压中', configuring: '配置中' };
+
 export function EnvironmentSection() {
   const qc = useQueryClient();
   const { config, localModels, cloudModels, activeLocalModel, activeCloudModel } = useGenerationModels();
@@ -24,6 +34,8 @@ export function EnvironmentSection() {
   const [checking, setChecking] = useState(false);
   const [repairing, setRepairing] = useState(false);
   const [pickingTools, setPickingTools] = useState(false);
+  const [comfyPackage, setComfyPackage] = useState('nvidia_cu126');
+  const [toolProgress, setToolProgress] = useState<ToolInstallProgress | null>(null);
   const [candidates, setCandidates] = useState<Record<string, string>>({});
   const [result, setResult] = useState<DiagnosticsResponse | null>(null);
   const selectedLocal = localModel || activeLocalModel?.id || '';
@@ -79,12 +91,35 @@ export function EnvironmentSection() {
     };
   }, [busy, downloading, qc, scenario]);
 
-  const repair = async (actions: string[]) => {
+  useEffect(() => {
+    if (!repairing) return;
+    const controller = new AbortController();
+    let timer: number;
+    const refresh = async () => {
+      try {
+        const progress = await workbenchRequest<ToolInstallProgress | null>(
+          '/api/diagnostics/tool-install', undefined, controller.signal);
+        if (!controller.signal.aborted) setToolProgress(progress);
+      } catch {
+        if (!controller.signal.aborted) setToolProgress(null);
+      }
+      if (!controller.signal.aborted) timer = window.setTimeout(refresh, 1000);
+    };
+    void refresh();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [repairing]);
+
+  const repair = async (actions: string[], checked = result) => {
     setRepairing(true);
     try {
-      const currentPaths = Object.fromEntries((result?.checks ?? []).flatMap((item) =>
+      const currentPaths = Object.fromEntries((checked?.checks ?? []).flatMap((item) =>
         item.candidates?.includes(candidates[item.id]) ? [[item.id, candidates[item.id]]] : []));
-      const updated = await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics/repair?${scenario}`, { actions, candidates: currentPaths });
+      const updated = await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics/repair?${scenario}`, {
+        actions, candidates: currentPaths, comfy_package: comfyPackage,
+      });
       setResult(updated);
       await qc.invalidateQueries({ queryKey: queryKeys.config });
       await qc.invalidateQueries({ queryKey: queryKeys.localModels });
@@ -94,7 +129,40 @@ export function EnvironmentSection() {
     } catch (error) {
       pushToast({ kind: 'error', title: '环境修复失败', detail: normalizeError(error).message });
     } finally {
+      setToolProgress(null);
       setRepairing(false);
+    }
+  };
+
+  const configureTools = async (blenderOnly = false) => {
+    setChecking(true);
+    try {
+      const checked = await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?` + scenario);
+      setResult(checked);
+      const ids = blenderOnly ? ['blender'] : ['blender', 'ollama', 'comfy'];
+      const actions = checked.checks.flatMap((item) =>
+        ids.includes(item.id) && item.repair_action && !pathRequired(item) &&
+        (!blenderOnly || item.repair_action === 'blender') ? [item.repair_action] : []);
+      if (actions.length > 0) await repair(actions, checked);
+    } catch (error) {
+      pushToast({ kind: 'error', title: '工具配置失败', detail: normalizeError(error).message });
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const chooseBlender = async () => {
+    setPickingTools(true);
+    try {
+      if (await desktopCommands.chooseBlender()) {
+        setResult(await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?` + scenario));
+        await qc.invalidateQueries({ queryKey: queryKeys.config });
+        pushToast({ kind: 'success', title: 'Blender 已配置' });
+      }
+    } catch (error) {
+      pushToast({ kind: 'error', title: 'Blender 配置失败', detail: normalizeError(error).message });
+    } finally {
+      setPickingTools(false);
     }
   };
 
@@ -179,6 +247,32 @@ export function EnvironmentSection() {
           </div>
         </div>
 
+        {mode === 'local' && <div className="settings-row">
+          <div>
+            <div className="text-[13px] font-medium text-[var(--ink)]">一键配置本地工具</div>
+            <div className="text-xs text-[var(--muted)]">复用已检测到的工具，按需下载缺少的运行环境。模型权重可在本地模型页下载。</div>
+          </div>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {kind === 'figurine' && <select aria-label="ComfyUI 下载版本" className="studio-select px-2 py-1.5 text-xs"
+              disabled={busy} value={comfyPackage} onChange={(event) => setComfyPackage(event.target.value)}>
+              <option value="nvidia_cu126">NVIDIA · CUDA 12.6</option>
+              <option value="nvidia">NVIDIA · CUDA 13</option>
+              <option value="amd">AMD</option>
+              <option value="intel">Intel</option>
+            </select>}
+            <button type="button" className="studio-btn py-1.5 px-3 text-xs" disabled={busy}
+              onClick={() => void configureTools()}>{busy ? '处理中…' : '一键配置（按需下载）'}</button>
+          </div>
+        </div>}
+
+        {toolProgress && <div className="settings-row" role="status">
+          <span className="text-xs text-[var(--ink)]">{TOOL_NAMES[toolProgress.tool]} · {INSTALL_PHASE[toolProgress.phase]}</span>
+          {toolProgress.phase === 'downloading' && toolProgress.total > 0 && <div className="flex items-center gap-2 text-xs">
+            <progress aria-label="工具下载进度" value={toolProgress.downloaded} max={toolProgress.total} />
+            <span>{Math.floor(toolProgress.downloaded * 100 / toolProgress.total)}%</span>
+          </div>}
+        </div>}
+
         {kind === 'figurine' && <div className="settings-row">
           <label htmlFor="diagnostic-model" className="text-[13.5px] text-[var(--ink)]">诊断模型</label>
           <select id="diagnostic-model" className="studio-select max-w-72 px-2 py-1.5 text-xs" disabled={busy}
@@ -196,11 +290,17 @@ export function EnvironmentSection() {
             <BrandAvatar brand="blender" size="sm" />
             <div>
               <div className="text-[13px] font-medium text-[var(--ink)]">Blender 网格处理与打印修复引擎</div>
-              <div className="text-xs text-[var(--muted)]">要求 Blender 4.3+（默认自动识别 tools 内便携版）</div>
+              <div className="text-xs text-[var(--muted)]">要求 Blender 4.3+，可识别本机安装或手动选择路径。</div>
             </div>
           </div>
-          <StatusBadge status={result?.checks.find((check) => check.id === 'blender')?.status ?? (config?.blender ? 'ready' : 'missing_config')}
-            customLabel={!result?.checks.some((check) => check.id === 'blender') && config?.blender ? '已找到工具' : undefined} />
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <StatusBadge status={result?.checks.find((check) => check.id === 'blender')?.status ?? (config?.blender ? 'ready' : 'missing_config')}
+              customLabel={!result?.checks.some((check) => check.id === 'blender') && config?.blender ? '已找到工具' : undefined} />
+            <button type="button" className="studio-btn py-1 px-2 text-xs" disabled={busy}
+              onClick={() => void configureTools(true)}>自动配置</button>
+            <button type="button" className="studio-btn py-1 px-2 text-xs" disabled={busy}
+              onClick={() => void chooseBlender()}>选择 Blender</button>
+          </div>
         </div>
 
         <div className="settings-row">

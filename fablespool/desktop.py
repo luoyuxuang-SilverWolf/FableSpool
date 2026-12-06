@@ -174,7 +174,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--workspace', required=True, type=Path)
     parser.add_argument('--production-workspace', type=Path)
+    parser.add_argument('--local-job', help=argparse.SUPPRESS)
+    parser.add_argument('--job-tools', type=Path, help=argparse.SUPPRESS)
+    parser.add_argument('--job-blender', help=argparse.SUPPRESS)
+    parser.add_argument('--job-freecad', help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.local_job:
+        from .local_task import run_local_child
+        run_local_child(args)
+        return
     sys.stdin.reconfigure(encoding='utf-8')
     sys.stdout.reconfigure(encoding='utf-8', newline='\n')
     workspace = DesktopWorkspace(args.workspace)
@@ -191,11 +199,12 @@ def main():
                     raise ValueError(message)
 
                 handlers.update(dict.fromkeys(
-                    ('workbench', 'select_tools', 'save_asset', 'export_location', 'configure_export_location',
+                    ('workbench', 'select_tools', 'select_blender', 'save_asset', 'export_location', 'configure_export_location',
                      'repair_import', 'prepare_update'), unavailable))
             else:
                 session.enter_context(production)
                 handlers.update(workbench=production.request, select_tools=production.select_tools,
+                                select_blender=production.select_blender,
                                 save_asset=production.save_asset, open_provider=open_provider,
                                 repair_import=production.repair.add,
                                 export_location=production.exports.current,
