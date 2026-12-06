@@ -8,11 +8,13 @@ import subprocess
 import webbrowser
 from contextlib import ExitStack, closing
 from copy import copy
+from http.client import HTTPException
 from pathlib import Path
 from threading import Event, Lock, Thread
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
+from .activity_log import ActivityLog
 from .api_errors import ApiError
 from .artifacts import MANIFEST, available_artifacts, delivery_checks, file_size, write_json
 from .cloud_run import cloud_figurine
@@ -29,7 +31,7 @@ from .progress import event
 from .repair import REPAIR_FILES, REPAIR_PROJECT, RepairWorkspace
 from .queue_runner import process_jobs, worker_lock
 from .recipes import INCOMPATIBLE, compatible
-from .tool_install import COMFY_PACKAGES, install_tool, supported as can_install_tools
+from .tool_install import COMFY_PACKAGES, identify_archive, install_tool, release as tool_release, supported as can_install_tools
 from .workbench import CLOUD_SETTINGS_PATH, JOB_PATH, LOCAL_MODEL_ACTION, Workbench, can_bundle, job_asset
 from .workflow import Settings, WorkflowError, json_api
 
@@ -59,6 +61,7 @@ class DesktopProduction:
     def __init__(self, workspace):
         self.workspace = workspace.resolve()
         self.store = JobStore(self.workspace / 'production')
+        self.activity = ActivityLog(self.store.root / 'activity-logs')
         self.exports = ExportLocation(self.workspace)
         self.repair = RepairWorkspace(self.workspace, self.store, self.exports)
         self.tools_file = self.store.root / 'local-tools.json'
@@ -72,6 +75,7 @@ class DesktopProduction:
         self.repair_environment_lock = Lock()
         self.install_tools_lock = Lock()
         self.tool_install_progress = None
+        self.tool_downloads_file = self.store.root / 'tool-downloads.json'
         self.migration = Migration(self.store, self.cloud, self.lock)
         self.stop = Event()
         self.runtime_file = self.store.root / 'runtime-preferences.json'
@@ -113,14 +117,21 @@ class DesktopProduction:
         return settings
 
     def __enter__(self):
+        self.activity.record('desktop_started')
         self.store.recover()
         self.worker.start()
         self.cloud_worker.start()
         if self.power_worker:
             self.power_worker.start()
+        pending = self.pending_tool_downloads()
+        if pending and can_install_tools():
+            self.tool_install_progress = {'tool': next(iter(pending)), 'phase': 'checking', 'downloaded': 0, 'total': 0}
+            self.repair_environment_lock.acquire()
+            Thread(target=self.resume_tool_downloads, args=(pending,), name='tool-download-resume', daemon=True).start()
         return self
 
     def __exit__(self, *_):
+        self.activity.record('desktop_stopping')
         self.workbench.local_models.close()
         self.stop.set()
         if self.power_worker:
@@ -177,6 +188,7 @@ class DesktopProduction:
             if tools != self.cloud.base.tools:
                 self.services.close()
                 self.launches.clear()
+                self.tool_install_progress = None
                 with self.cloud.lock:
                     self.cloud.base = settings
             return {'path': str(tools)}
@@ -324,24 +336,75 @@ class DesktopProduction:
             self.save_tool_path('blender', path)
         return {'path': str(path)}
 
-    def download_tool(self, name, target, comfy_package):
+    def pending_tool_downloads(self):
+        try:
+            state = json.loads(self.tool_downloads_file.read_text(encoding='utf-8'))
+            if state.get('tools') == str(self.cloud.base.tools):
+                return {name: variant for name, variant in state['packages'].items()
+                        if name in ('ollama', 'comfy', 'blender') and isinstance(variant, str) and variant in COMFY_PACKAGES}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        return {}
+
+    def save_tool_downloads(self, pending):
+        write_json(self.tool_downloads_file, {'tools': str(self.cloud.base.tools), 'packages': pending})
+
+    def resume_tool_downloads(self, pending):
+        try:
+            for name, variant in pending.items():
+                if self.stop.is_set():
+                    break
+                try:
+                    self.download_tool(name, ('local', 'figurine', None, None), variant)
+                except (OSError, ValueError, HTTPException, WorkflowError):
+                    break
+        finally:
+            self.repair_environment_lock.release()
+
+    def install_tool_archive(self, source):
+        if not self.repair_environment_lock.acquire(blocking=False):
+            raise ValueError('工具配置正在运行，请等待完成后再导入。')
+        try:
+            source = Path(source).resolve(strict=True)
+            if not source.is_file():
+                raise ValueError('请选择官方工具包文件。')
+            name, variant = identify_archive(source)
+            self.download_tool(name, ('local', 'figurine', None, None), variant, local_archive=source)
+            return {'tool': name}
+        finally:
+            self.repair_environment_lock.release()
+
+    def download_tool(self, name, target, comfy_package, *, local_archive=None):
         with self.lock:
             if not self.install_tools_lock.acquire(blocking=False):
                 raise ValueError('已有工具正在安装，请等待安装完成。')
             tools = self.cloud.base.tools
         def progress(phase, downloaded, total):
+            if not self.tool_install_progress or self.tool_install_progress['phase'] != phase:
+                self.activity.record('tool_setup', tool=name, phase=phase, downloaded=downloaded, total=total,
+                                     source='import' if local_archive is not None else 'download')
             self.tool_install_progress = {'tool': name, 'phase': phase, 'downloaded': downloaded, 'total': total}
 
         try:
             progress('checking', 0, 0)
-            path = install_tool(tools, name, comfy_package, progress=progress)
+            path = install_tool(tools, name, comfy_package, progress=progress, local_archive=local_archive)
             progress('configuring', 0, 0)
             if name == 'blender':
                 self.select_blender(path / 'blender.exe')
             else:
                 self.start_services(*target[:3], local_model=target[3], only=name, wait=True, wait_limit=25)
+            pending = self.pending_tool_downloads()
+            if name in pending:
+                pending.pop(name)
+                self.save_tool_downloads(pending)
+            progress('completed', 0, 0)
+        except (OSError, ValueError, HTTPException, WorkflowError) as error:
+            message = str(error) if isinstance(error, ValueError) else '工具配置未完成。重新配置可继续已下载的部分，或导入官方包。'
+            self.activity.record('tool_setup', tool=name, phase='failed', error_type=type(error).__name__,
+                                 downloaded=self.tool_install_progress['downloaded'], total=self.tool_install_progress['total'])
+            self.tool_install_progress = {**self.tool_install_progress, 'phase': 'failed', 'error': message}
+            raise
         finally:
-            self.tool_install_progress = None
             self.install_tools_lock.release()
 
     def repair_environment(self, target, actions, candidates, comfy_package='nvidia_cu126'):
@@ -356,6 +419,11 @@ class DesktopProduction:
             raise ValueError('环境修复正在运行，请等待复检完成。')
         try:
             result = self.environment(*target)
+            downloads = {item['repair_action'][8:]: comfy_package for item in result['checks']
+                         if item.get('repair_action') in ('install_blender', 'install_ollama', 'install_comfy')
+                         and item['repair_action'] in actions}
+            if downloads:
+                self.save_tool_downloads({**self.pending_tool_downloads(), **downloads})
             failures = {}
             for action in dict.fromkeys(actions):
                 if not any(item.get('repair_action') == action for item in result['checks']):
@@ -377,7 +445,7 @@ class DesktopProduction:
                         settings = self.cloud.base
                         identifier = target[3] or settings.default_local_model
                         self.workbench.local_models.request(settings, identifier, 'repair', {})
-                except (OSError, ValueError, WorkflowError) as error:
+                except (OSError, ValueError, HTTPException, WorkflowError) as error:
                     check_id = action.removeprefix('install_')
                     failures[check_id] = str(error) if isinstance(error, ValueError) else '修复未完成。请检查网络、磁盘空间或服务状态。'
                 result = self.environment(*target)
@@ -436,9 +504,9 @@ class DesktopProduction:
     def prepare_update(self):
         with self.lock, self.workbench.local_models.lock, self.store.connection() as db:
             running = db.execute("SELECT 1 FROM jobs WHERE status IN ('running', 'pausing') AND can_execute(request) LIMIT 1").fetchone()
-            if running or self.repair.lock.locked() or self.workbench.local_models.busy() or (
+            if running or self.repair_environment_lock.locked() or self.repair.lock.locked() or self.workbench.local_models.busy() or (
                     self.migration.thread and self.migration.thread.is_alive()):
-                raise ApiError('生成、修复、迁移或模型下载正在运行。请等操作结束再开始更新。', 'update_workspace_busy', 409)
+                raise ApiError('生成、修复、迁移、工具配置或模型下载正在运行。请等操作结束再开始更新。', 'update_workspace_busy', 409)
             backup_dir = self.store.root / '.update-backups'
             backup_dir.mkdir(exist_ok=True)
             temporary = backup_dir / 'jobs.sqlite3.tmp'
@@ -507,6 +575,14 @@ class DesktopProduction:
                 return {'value': value, 'assets': {}}
         if target.path == '/api/diagnostics/tool-install' and body is None:
             return {'value': self.tool_install_progress, 'assets': {}}
+        if target.path == '/api/diagnostics/tool-archive' and isinstance(body, dict):
+            name, variant = body.get('tool'), body.get('comfy_package', 'nvidia_cu126')
+            if name not in ('ollama', 'comfy') or not isinstance(variant, str) or variant not in COMFY_PACKAGES:
+                raise ValueError('请选择受支持的工具和显卡版本。')
+            url, _, _ = tool_release(name, variant)
+            if not webbrowser.open(url):
+                raise ValueError('无法打开官方下载页。')
+            return {'value': None, 'assets': {}}
         if target.path in ('/api/diagnostics', '/api/diagnostics/repair'):
             query = parse_qs(target.query, max_num_fields=8)
             scenario = tuple(query.get(key, [default])[0] for key, default in (

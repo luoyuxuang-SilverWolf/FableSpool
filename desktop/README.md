@@ -1,4 +1,4 @@
-# FableSpool v0.3.2 Windows 客户端
+# FableSpool Windows 客户端
 
 可在本地或 API 模式生成手办与尺寸件，也可导入 STL、OBJ、GLB 或 3MF，预览原件后运行打印检查和修复。 [本地模型配置](../README.md#本地模型服务)
 
@@ -9,11 +9,12 @@
 - **模型服务**管理云端凭据与服务参数，测试连接。
 - **默认模型**选择新建任务的常用模型。
 - **本地模型**管理权重下载、校验和试跑。
-- **内置工具**按任务类型检测依赖。使用「一键配置（按需下载）」复用已有工具、获取缺少的官方工具包并启动本地服务。Blender 支持自动识别和手动选择。模型权重在「本地模型」页管理。
+- **内置工具**按任务类型检测依赖。一键配置会从官方源下载缺少的工具，已收到的数据可在重启后续传。切换设置页时，检测结果和下载进度会保留。也可导入官方 Ollama ZIP 或 ComfyUI 便携 7z，应用会校验并配置。模型权重在「本地模型」页管理。
 - **通用**调整日志跟随、任务启动后的面板切换和 A1 热床网格等工作台偏好。
 - **外观**调整主题、缩放和任务列表位置。
 - **数据**设置导出目录，扫描并迁移旧工作区。
 - **归档**查看凭据保存记录，导入或导出早期版本的单任务归档。
+- **操作日志**将页面操作、后台操作、耗时和错误类型记录在本机。可导出 ZIP 供开发者排查。
 - **关于与更新**查看当前版本、手动检查最新稳定版和下载安装包。
 
 ## 本机开发
@@ -49,10 +50,10 @@ npm.cmd --prefix desktop run build:installer:local -- -- --locked
 
 ```powershell
 npm.cmd --prefix desktop run build:installer -- -- --locked
-powershell -NoProfile -ExecutionPolicy Bypass -File desktop/release-assets.ps1 -Notes docs/release-v0.3.2.md
+powershell -NoProfile -ExecutionPolicy Bypass -File desktop/release-assets.ps1 -Notes docs/release-v0.3.3.md
 ```
 
-将 `desktop/.build/releases/v0.3.2/` 下的安装包、签名、`latest.json` 和 `SHA256SUMS.txt` 一同附到 `v0.3.2` 草稿。审核附件与升级结果后，将它发布为最新稳定版。后续更新需继续使用同一密钥，并为对应版本生成签名和清单。
+将 `desktop/.build/releases/v0.3.3/` 下的安装包、签名、`latest.json` 和 `SHA256SUMS.txt` 一同附到 `v0.3.3` 草稿。审核附件与升级结果后，将它发布为最新稳定版。后续更新需继续使用同一密钥，并为对应版本生成签名和清单。
 
 ### 首次安装
 

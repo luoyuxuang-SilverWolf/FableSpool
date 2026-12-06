@@ -114,3 +114,63 @@ test('generation detail polls through active states and stops at the terminal st
   assert.equal(useJobLive('job', true).refetchInterval(state('queued')), 1500);
   assert.equal(useJobLive('job', true).refetchInterval(state('blocked')), false);
 });
+
+test('environment progress reconnects to a running download after leaving the tools page', async (t) => {
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const originalWindow = global.window;
+  global.window = { setTimeout: () => 1, clearTimeout: () => {} };
+  t.after(() => { global.window = originalWindow; });
+  let effects = [];
+  let progress = { tool: 'ollama', phase: 'downloading', downloaded: 25, total: 100 };
+  let finishRepair;
+  let requests = 0;
+  const checked = { checks: [{ id: 'ollama', label: 'Ollama', repair_action: 'install_ollama' }] };
+  const { createStore } = require('zustand/vanilla');
+  const { EnvironmentSection } = loadModule('features/settings/EnvironmentSection.tsx', {
+    react: { useEffect: (effect) => effects.push(effect) },
+    zustand: { create: (initializer) => {
+      const store = createStore(initializer);
+      return Object.assign(() => store.getState(), store);
+    } },
+    '@tanstack/react-query': { useQueryClient: () => ({ invalidateQueries: async () => {} }) },
+    '@/api/queries': { queryKeys: {} },
+    '@/stores/layout': { useLayoutStore: () => () => {} },
+    '@/stores/generateDraft': { useGenerateDraftStore: { getState: () => ({ mode: 'local', kind: 'dimension' }) } },
+    '@/features/generate/generationModels': { useGenerationModels: () => ({ localModels: [], cloudModels: [] }) },
+    '@/api/tauri': {
+      isTauriRuntime: () => true,
+      workbenchRequest: async (route) => {
+        if (route === '/api/diagnostics/tool-install') {
+          requests += 1;
+          return progress;
+        }
+        if (route.startsWith('/api/diagnostics/repair?')) return await new Promise((resolve) => { finishRepair = resolve; });
+        return checked;
+      },
+    },
+  });
+
+  const mount = () => {
+    effects = [];
+    const view = EnvironmentSection();
+    const cleanups = effects.map((effect) => effect());
+    return { view, unmount: () => cleanups.forEach((cleanup) => cleanup?.()) };
+  };
+  const first = mount();
+  const configure = elements(first.view).find((element) => element.props['data-log-action'] === 'configure-tools');
+  configure.props.onClick();
+  await tick();
+  assert.equal(typeof finishRepair, 'function');
+  assert.ok(renderedText(EnvironmentSection()).includes('25%'));
+  first.unmount();
+
+  progress = { ...progress, downloaded: 80 };
+  const returned = mount();
+  await tick();
+  assert.equal(requests, 2);
+  assert.ok(renderedText(EnvironmentSection()).includes('80%'));
+  assert.equal(elements(EnvironmentSection()).find((element) => element.props['data-log-action'] === 'configure-tools').props.disabled, true);
+  finishRepair({ checks: [{ id: 'ollama', label: 'Ollama', status: 'ready' }] });
+  await tick();
+  returned.unmount();
+});

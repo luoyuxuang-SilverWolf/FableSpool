@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { isTauriRuntime, normalizeError, workbenchRequest } from '@/api/tauri';
+import { observeDesktopActivity } from '@/api/activity';
 import { useLayoutStore } from '@/stores/layout';
 import { usePreferencesStore } from '@/stores/preferences';
 import { useGenerateDraftStore } from '@/stores/generateDraft';
@@ -33,6 +34,8 @@ function StudioShell() {
   const powerSync = useRef(Promise.resolve());
   const updateVersion = useUpdateStore((s) => s.available?.version);
   const installingUpdate = useUpdateStore((s) => s.installing);
+
+  useEffect(observeDesktopActivity, []);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;

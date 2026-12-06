@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react';
-import { FolderSearch, Loader2, Stethoscope, Wrench } from 'lucide-react';
+import { useEffect } from 'react';
+import { FileArchive, FolderSearch, Loader2, Stethoscope, Wrench } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
-import { desktopCommands, normalizeError, workbenchRequest } from '@/api/tauri';
+import { create } from 'zustand';
+import { desktopCommands, isTauriRuntime, normalizeError, workbenchRequest } from '@/api/tauri';
 import { queryKeys } from '@/api/queries';
 import { useLayoutStore } from '@/stores/layout';
 import { BrandAvatar } from '@/components/ui/BrandAvatar';
@@ -13,13 +14,28 @@ import { useGenerateDraftStore } from '@/stores/generateDraft';
 
 interface ToolInstallProgress {
   tool: 'ollama' | 'comfy' | 'blender';
-  phase: 'checking' | 'downloading' | 'unpacking' | 'configuring';
+  phase: 'checking' | 'downloading' | 'verifying' | 'unpacking' | 'configuring' | 'completed' | 'failed';
   downloaded: number;
   total: number;
+  error?: string;
 }
 
 const TOOL_NAMES = { ollama: 'Ollama', comfy: 'ComfyUI', blender: 'Blender' };
-const INSTALL_PHASE = { checking: '核对下载信息', downloading: '下载中', unpacking: '解压中', configuring: '配置中' };
+const INSTALL_PHASE = {
+  checking: '核对工具包', downloading: '下载中', verifying: '校验中', unpacking: '解压中',
+  configuring: '配置中', completed: '配置完成', failed: '配置未完成',
+};
+
+const useEnvironmentState = create(() => ({
+  mode: null as ExecutionMode | null, kind: null as TaskKind | null,
+  localModel: '', cloudModel: '', checking: false, repairing: false, pickingTools: false, importing: false,
+  comfyPackage: 'nvidia_cu126', toolProgress: null as ToolInstallProgress | null,
+  candidates: {} as Record<string, string>, result: null as DiagnosticsResponse | null, error: '',
+}));
+
+function installing(progress: ToolInstallProgress | null) {
+  return !!progress && progress.phase !== 'completed' && progress.phase !== 'failed';
+}
 
 export function EnvironmentSection() {
   const qc = useQueryClient();
@@ -27,20 +43,15 @@ export function EnvironmentSection() {
   const pushToast = useLayoutStore((s) => s.pushToast);
   const openSettings = useLayoutStore((s) => s.openSettings);
 
-  const [mode, setMode] = useState<ExecutionMode>(() => useGenerateDraftStore.getState().mode);
-  const [kind, setKind] = useState<TaskKind>(() => useGenerateDraftStore.getState().kind);
-  const [localModel, setLocalModel] = useState('');
-  const [cloudModel, setCloudModel] = useState('');
-  const [checking, setChecking] = useState(false);
-  const [repairing, setRepairing] = useState(false);
-  const [pickingTools, setPickingTools] = useState(false);
-  const [comfyPackage, setComfyPackage] = useState('nvidia_cu126');
-  const [toolProgress, setToolProgress] = useState<ToolInstallProgress | null>(null);
-  const [candidates, setCandidates] = useState<Record<string, string>>({});
-  const [result, setResult] = useState<DiagnosticsResponse | null>(null);
+  const state = useEnvironmentState();
+  const { localModel, cloudModel, checking, repairing, pickingTools, importing, comfyPackage, toolProgress,
+    candidates, result, error } = state;
+  const mode = state.mode ?? useGenerateDraftStore.getState().mode;
+  const kind = state.kind ?? useGenerateDraftStore.getState().kind;
+  const update = useEnvironmentState.setState;
   const selectedLocal = localModel || activeLocalModel?.id || '';
   const selectedCloud = cloudModel || activeCloudModel?.id || '';
-  const busy = checking || repairing || pickingTools;
+  const busy = checking || repairing || pickingTools || importing || installing(toolProgress);
   const params = new URLSearchParams({ mode, kind });
   if (kind === 'figurine') {
     if (mode === 'local' && selectedLocal) params.set('local_model', selectedLocal);
@@ -53,16 +64,21 @@ export function EnvironmentSection() {
   const repairActions = result?.checks.flatMap((item) =>
     item.repair_action && !item.repair_label && !pathRequired(item) ? [item.repair_action] : []) ?? [];
 
+  const reportError = (title: string, err: unknown) => {
+    const message = normalizeError(err).message;
+    update({ error: message });
+    pushToast({ kind: 'error', title, detail: message });
+  };
+
   const runDiagnostics = async () => {
-    setChecking(true);
-    setResult(null);
-    setCandidates({});
+    update({ checking: true, error: '', mode, kind,
+      ...(mode === 'local' ? { localModel: selectedLocal } : { cloudModel: selectedCloud }) });
     try {
-      setResult(await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?${scenario}`));
+      update({ result: await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?${scenario}`) });
     } catch (err) {
-      pushToast({ kind: 'error', title: '环境诊断失败', detail: normalizeError(err).message });
+      reportError('环境诊断失败', err);
     } finally {
-      setChecking(false);
+      update({ checking: false });
     }
   };
 
@@ -74,7 +90,7 @@ export function EnvironmentSection() {
       try {
         const next = await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?${scenario}`, undefined, request.signal);
         if (request.signal.aborted) return;
-        setResult(next);
+        update({ result: next });
         if (next.checks.some((item) => item.model_download)) timer = window.setTimeout(refresh, 1800);
         else {
           void qc.invalidateQueries({ queryKey: queryKeys.localModels });
@@ -89,19 +105,26 @@ export function EnvironmentSection() {
       request.abort();
       window.clearTimeout(timer);
     };
-  }, [busy, downloading, qc, scenario]);
+  }, [busy, downloading, qc, scenario, update]);
 
   useEffect(() => {
-    if (!repairing) return;
+    if (!isTauriRuntime()) return;
     const controller = new AbortController();
     let timer: number;
     const refresh = async () => {
       try {
         const progress = await workbenchRequest<ToolInstallProgress | null>(
           '/api/diagnostics/tool-install', undefined, controller.signal);
-        if (!controller.signal.aborted) setToolProgress(progress);
+        if (controller.signal.aborted) return;
+        const previous = useEnvironmentState.getState();
+        update({ toolProgress: progress });
+        if (progress?.phase === 'completed' && installing(previous.toolProgress) &&
+            !previous.checking && !previous.repairing && !previous.importing) {
+          const next = await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?${scenario}`, undefined, controller.signal);
+          if (!controller.signal.aborted && !useEnvironmentState.getState().checking) update({ result: next });
+        }
       } catch {
-        if (!controller.signal.aborted) setToolProgress(null);
+        // Keep the latest known progress if an IPC poll temporarily fails.
       }
       if (!controller.signal.aborted) timer = window.setTimeout(refresh, 1000);
     };
@@ -110,59 +133,76 @@ export function EnvironmentSection() {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [repairing]);
+  }, [scenario, update]);
 
   const repair = async (actions: string[], checked = result) => {
-    setRepairing(true);
+    update({ repairing: true, error: '' });
     try {
       const currentPaths = Object.fromEntries((checked?.checks ?? []).flatMap((item) =>
         item.candidates?.includes(candidates[item.id]) ? [[item.id, candidates[item.id]]] : []));
       const updated = await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics/repair?${scenario}`, {
         actions, candidates: currentPaths, comfy_package: comfyPackage,
       });
-      setResult(updated);
+      update({ result: updated });
       await qc.invalidateQueries({ queryKey: queryKeys.config });
       await qc.invalidateQueries({ queryKey: queryKeys.localModels });
       for (const [id, message] of Object.entries(updated.repair_errors ?? {})) {
         pushToast({ kind: 'error', title: updated.checks.find((item) => item.id === id)?.label ?? '修复失败', detail: message });
       }
     } catch (error) {
-      pushToast({ kind: 'error', title: '环境修复失败', detail: normalizeError(error).message });
+      reportError('环境修复失败', error);
     } finally {
-      setToolProgress(null);
-      setRepairing(false);
+      update({ repairing: false });
     }
   };
 
   const configureTools = async (blenderOnly = false) => {
-    setChecking(true);
+    update({ checking: true, error: '', mode, kind,
+      ...(mode === 'local' ? { localModel: selectedLocal } : { cloudModel: selectedCloud }) });
     try {
       const checked = await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?` + scenario);
-      setResult(checked);
+      update({ result: checked });
       const ids = blenderOnly ? ['blender'] : ['blender', 'ollama', 'comfy'];
       const actions = checked.checks.flatMap((item) =>
         ids.includes(item.id) && item.repair_action && !pathRequired(item) &&
         (!blenderOnly || item.repair_action === 'blender') ? [item.repair_action] : []);
       if (actions.length > 0) await repair(actions, checked);
     } catch (error) {
-      pushToast({ kind: 'error', title: '工具配置失败', detail: normalizeError(error).message });
+      reportError('工具配置失败', error);
     } finally {
-      setChecking(false);
+      update({ checking: false });
+    }
+  };
+
+  const importToolArchive = async () => {
+    update({ importing: true, error: '' });
+    try {
+      const imported = await desktopCommands.chooseToolArchive();
+      if (!imported) return;
+      update({ result: await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?${scenario}`) });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: queryKeys.config }), qc.invalidateQueries({ queryKey: queryKeys.localModels }),
+      ]);
+      pushToast({ kind: 'success', title: `${TOOL_NAMES[imported.tool]} 工具包已配置` });
+    } catch (err) {
+      reportError('工具包导入失败', err);
+    } finally {
+      update({ importing: false });
     }
   };
 
   const chooseBlender = async () => {
-    setPickingTools(true);
+    update({ pickingTools: true, error: '' });
     try {
       if (await desktopCommands.chooseBlender()) {
-        setResult(await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?` + scenario));
+        update({ result: await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?${scenario}`) });
         await qc.invalidateQueries({ queryKey: queryKeys.config });
         pushToast({ kind: 'success', title: 'Blender 已配置' });
       }
     } catch (error) {
-      pushToast({ kind: 'error', title: 'Blender 配置失败', detail: normalizeError(error).message });
+      reportError('Blender 配置失败', error);
     } finally {
-      setPickingTools(false);
+      update({ pickingTools: false });
     }
   };
 
@@ -183,20 +223,28 @@ export function EnvironmentSection() {
   };
 
   const handleChooseTools = async () => {
-    setPickingTools(true);
+    update({ pickingTools: true, error: '' });
     try {
       const picked = await desktopCommands.chooseTools();
       if (picked?.path) {
-        setResult(null);
+        update({ result: null, candidates: {}, toolProgress: null });
         await qc.invalidateQueries({ queryKey: queryKeys.config });
         await qc.invalidateQueries({ queryKey: queryKeys.localModels });
         await qc.invalidateQueries({ queryKey: queryKeys.migrationStatus });
         pushToast({ kind: 'success', title: '工具目录已更新', detail: picked.path });
       }
     } catch (err) {
-      pushToast({ kind: 'error', title: '选择工具目录失败', detail: normalizeError(err).message });
+      reportError('选择工具目录失败', err);
     } finally {
-      setPickingTools(false);
+      update({ pickingTools: false });
+    }
+  };
+
+  const openToolArchive = async (tool: string) => {
+    try {
+      await workbenchRequest('/api/diagnostics/tool-archive', { tool, comfy_package: comfyPackage });
+    } catch (err) {
+      reportError('无法打开官方下载', err);
     }
   };
 
@@ -209,6 +257,7 @@ export function EnvironmentSection() {
             type="button"
             disabled={busy}
             onClick={handleChooseTools}
+            data-log-action="select-tools"
             className="studio-btn py-1 px-3 text-xs font-normal"
           >
             {pickingTools ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FolderSearch className="w-3.5 h-3.5" />}
@@ -221,7 +270,7 @@ export function EnvironmentSection() {
           <div className="flex items-center gap-2">
             <SegmentedControl<ExecutionMode>
               value={mode}
-              onChange={(value) => { if (!busy) { setMode(value); setResult(null); } }}
+              onChange={(value) => { if (!busy) update({ mode: value, result: null, candidates: {}, error: '' }); }}
               options={[
                 { value: 'local', label: '本地模式' },
                 { value: 'cloud_api', label: 'API 模式' },
@@ -229,7 +278,7 @@ export function EnvironmentSection() {
             />
             <SegmentedControl<TaskKind>
               value={kind}
-              onChange={(value) => { if (!busy) { setKind(value); setResult(null); } }}
+              onChange={(value) => { if (!busy) update({ kind: value, result: null, candidates: {}, error: '' }); }}
               options={[
                 { value: 'figurine', label: '手办' },
                 { value: 'dimension', label: '尺寸件' },
@@ -239,6 +288,7 @@ export function EnvironmentSection() {
               type="button"
               disabled={busy || (mode === 'cloud_api' && kind === 'figurine' && !selectedCloud)}
               onClick={runDiagnostics}
+              data-log-action="check-environment"
               className="studio-btn studio-btn-primary py-1.5 px-3.5 text-xs"
             >
               {checking ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Stethoscope className="w-3.5 h-3.5" />}
@@ -254,31 +304,38 @@ export function EnvironmentSection() {
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
             {kind === 'figurine' && <select aria-label="ComfyUI 下载版本" className="studio-select px-2 py-1.5 text-xs"
-              disabled={busy} value={comfyPackage} onChange={(event) => setComfyPackage(event.target.value)}>
+              disabled={busy} value={comfyPackage} onChange={(event) => update({ comfyPackage: event.target.value })}>
               <option value="nvidia_cu126">NVIDIA · CUDA 12.6</option>
               <option value="nvidia">NVIDIA · CUDA 13</option>
               <option value="amd">AMD</option>
               <option value="intel">Intel</option>
             </select>}
             <button type="button" className="studio-btn py-1.5 px-3 text-xs" disabled={busy}
-              onClick={() => void configureTools()}>{busy ? '处理中…' : '一键配置（按需下载）'}</button>
+              data-log-action="configure-tools" onClick={() => void configureTools()}>{busy ? '处理中…' : '一键配置（按需下载）'}</button>
+            <button type="button" className="studio-btn py-1.5 px-3 text-xs" disabled={busy}
+              data-log-action="import-tool-archive" onClick={() => void importToolArchive()}>
+              {importing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <FileArchive className="w-3.5 h-3.5" />}
+              {importing ? '导入中…' : '导入安装包'}
+            </button>
           </div>
         </div>}
 
         {toolProgress && <div className="settings-row" role="status">
           <span className="text-xs text-[var(--ink)]">{TOOL_NAMES[toolProgress.tool]} · {INSTALL_PHASE[toolProgress.phase]}</span>
-          {toolProgress.phase === 'downloading' && toolProgress.total > 0 && <div className="flex items-center gap-2 text-xs">
+          {(toolProgress.phase === 'downloading' || toolProgress.phase === 'verifying') && toolProgress.total > 0 && <div className="flex items-center gap-2 text-xs">
             <progress aria-label="工具下载进度" value={toolProgress.downloaded} max={toolProgress.total} />
             <span>{Math.floor(toolProgress.downloaded * 100 / toolProgress.total)}%</span>
           </div>}
+          {toolProgress.error && <span className="text-xs text-[var(--danger)]">{toolProgress.error}</span>}
         </div>}
+        {error && <div role="alert" className="settings-row text-xs text-[var(--danger)]">{error}</div>}
 
         {kind === 'figurine' && <div className="settings-row">
           <label htmlFor="diagnostic-model" className="text-[13.5px] text-[var(--ink)]">诊断模型</label>
           <select id="diagnostic-model" className="studio-select max-w-72 px-2 py-1.5 text-xs" disabled={busy}
             value={mode === 'local' ? selectedLocal : selectedCloud} onChange={(event) => {
-              (mode === 'local' ? setLocalModel : setCloudModel)(event.target.value);
-              setResult(null);
+              update({ [mode === 'local' ? 'localModel' : 'cloudModel']: event.target.value,
+                result: null, candidates: {}, error: '' });
             }}>
             <option value="" disabled>请选择模型</option>
             {(mode === 'local' ? localModels : cloudModels).map((model) => <option key={model.id} value={model.id}>{model.label}</option>)}
@@ -299,7 +356,7 @@ export function EnvironmentSection() {
             <button type="button" className="studio-btn py-1 px-2 text-xs" disabled={busy}
               onClick={() => void configureTools(true)}>自动配置</button>
             <button type="button" className="studio-btn py-1 px-2 text-xs" disabled={busy}
-              onClick={() => void chooseBlender()}>选择 Blender</button>
+              data-log-action="select-blender" onClick={() => void chooseBlender()}>选择 Blender</button>
           </div>
         </div>
 
@@ -353,9 +410,8 @@ export function EnvironmentSection() {
                 {result.repair_errors?.[chk.id] && <div className="text-xs text-[var(--danger)] mt-1">{result.repair_errors[chk.id]}</div>}
                 {(chk.candidates?.length ?? 0) > 1 && (
                   <select className="studio-select mt-2 w-full text-xs" aria-label={`选择 ${chk.label} 路径`}
-                    disabled={busy} value={candidates[chk.id] ?? ''} onChange={(event) => {
-                      setCandidates((old) => ({ ...old, [chk.id]: event.target.value }));
-                    }}>
+                    disabled={busy} value={candidates[chk.id] ?? ''} onChange={(event) =>
+                      update({ candidates: { ...candidates, [chk.id]: event.target.value } })}>
                     <option value="">选择要使用的安装路径</option>
                     {chk.candidates?.map((path) => <option key={path} value={path}>{path}</option>)}
                   </select>
@@ -372,6 +428,9 @@ export function EnvironmentSection() {
                   onClick={() => void pauseDownload(chk.model_download!)}>暂停下载</button>}
                 {chk.guide && <button type="button" className="studio-btn py-1 px-2 text-xs"
                   onClick={() => void showGuide(chk.guide!)}>安装说明</button>}
+                {(chk.repair_action === 'install_ollama' || chk.repair_action === 'install_comfy') &&
+                  <button type="button" className="studio-btn py-1 px-2 text-xs"
+                    data-log-action="download-tool-archive" onClick={() => void openToolArchive(chk.id)}>下载原包</button>}
                 {chk.status === 'missing_config' && ['dashscope', 'tokenhub', 'tripo', 'meshy', 'fal'].includes(chk.id) && (
                   <button type="button" className="studio-btn py-1 px-2 text-xs" onClick={() => openSettings('providers')}>配置凭据</button>
                 )}

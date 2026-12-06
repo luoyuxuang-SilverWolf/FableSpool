@@ -12,9 +12,11 @@ from threading import Lock
 from time import monotonic
 from contextlib import ExitStack, closing
 from functools import partial
+from http.client import HTTPException
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .activity_log import request_label
 from .api_errors import ApiError
 from .artifacts import (EXPORT_ROLES, FINAL_STATES, GLB_NAME, MANIFEST, QUAD_FBX, available_artifacts, complete_glb, file_digest,
                         required_outputs)
@@ -188,6 +190,7 @@ def main():
     workspace = DesktopWorkspace(args.workspace)
     handlers = {'status': workspace.status, 'select_source': workspace.select_source,
                 'import_job': workspace.import_job, 'save_bundle': workspace.save_bundle}
+    activity = None
     with ExitStack() as session:
         if args.production_workspace:
             from .desktop_production import DesktopProduction, open_provider, worker_lock
@@ -199,17 +202,20 @@ def main():
                     raise ValueError(message)
 
                 handlers.update(dict.fromkeys(
-                    ('workbench', 'select_tools', 'select_blender', 'save_asset', 'export_location', 'configure_export_location',
+                    ('workbench', 'select_tools', 'select_blender', 'install_tool_archive', 'save_asset', 'export_location', 'configure_export_location',
                      'repair_import', 'prepare_update'), unavailable))
             else:
                 session.enter_context(production)
                 handlers.update(workbench=production.request, select_tools=production.select_tools,
                                 select_blender=production.select_blender,
+                                install_tool_archive=production.install_tool_archive,
                                 save_asset=production.save_asset, open_provider=open_provider,
                                 repair_import=production.repair.add,
                                 export_location=production.exports.current,
                                 configure_export_location=production.exports.configure,
                                 prepare_update=production.prepare_update)
+                activity = production.activity
+                handlers.update(activity_events=activity.ui, export_activity=activity.export)
                 migration = production.migration
                 handlers.update(migration_status=migration.status,
                                 migration_scan=partial(migration.perform, migration.inspect),
@@ -217,20 +223,21 @@ def main():
                                 migration_resume=partial(migration.perform, migration.resume),
                                 migration_rollback=partial(migration.perform, migration.rollback),
                                 migration_discard=partial(migration.perform, migration.discard))
-        serve(handlers)
+        serve(handlers, activity)
 
 
 class BackgroundOperations:
-    def __init__(self, handlers, executor):
+    def __init__(self, handlers, executor, activity=None):
         self.handlers = handlers
         self.executor = executor
+        self.activity = activity
         self.lock = Lock()
         self.pending = {}
 
     def start(self, operation, arguments):
         path = arguments.get('path', '')
         route = path.partition('?')[0]
-        if operation not in ('save_asset', 'save_bundle', 'repair_import', 'migration_scan', 'migration_start',
+        if operation not in ('save_asset', 'save_bundle', 'repair_import', 'install_tool_archive', 'export_activity', 'migration_scan', 'migration_start',
                              'migration_resume', 'migration_rollback', 'migration_discard', 'select_source') and not (
                 operation == 'workbench' and (route in ('/api/diagnostics', '/api/diagnostics/repair', '/api/cloud-settings/test')
                     or route == '/api/repair/from-job'
@@ -244,8 +251,29 @@ class BackgroundOperations:
                 oldest = next(key for key, future in self.pending.items() if future.done())
                 del self.pending[oldest]
             identifier = uuid.uuid4().hex
-            self.pending[identifier] = self.executor.submit(self.handlers[operation], **arguments)
+            self.pending[identifier] = self.executor.submit(self.run, identifier, operation, arguments)
         return {'operation_id': identifier}
+
+    def run(self, identifier, operation, arguments):
+        if self.activity is None:
+            return self.handlers[operation](**arguments)
+        action = request_label(operation, arguments)
+        started = monotonic()
+        self.activity.record('operation_started', operation=action, id=identifier)
+        status = 'ok'
+        error_code = None
+        try:
+            result = self.handlers[operation](**arguments)
+            if isinstance(result, dict) and isinstance(result.get('value'), dict) and result['value'].get('repair_errors'):
+                status = 'partial'
+            return result
+        except Exception as error:
+            status = 'error'
+            error_code = error.code if isinstance(error, ApiError) else type(error).__name__
+            raise
+        finally:
+            self.activity.record('operation_finished', operation=action, id=identifier, status=status,
+                                 error_code=error_code, elapsed_ms=round((monotonic() - started) * 1000))
 
     def status(self, identifier):
         with self.lock:
@@ -261,19 +289,23 @@ class BackgroundOperations:
             return self.handlers['prepare_update']()
 
 
-def serve(handlers):
+def serve(handlers, activity=None):
     with ThreadPoolExecutor(max_workers=2, thread_name_prefix='desktop-operation') as executor:
-        operations = BackgroundOperations(handlers, executor)
+        operations = BackgroundOperations(handlers, executor, activity)
         handlers.update(operation_start=operations.start, operation_status=operations.status)
         for line in sys.stdin:
             started = monotonic()
             request_id = None
             operation = ''
+            arguments = {}
             try:
                 message = json.loads(line)
                 operation = message['op']
                 request_id = message.get('request_id')
-                result = operations.prepare_update() if operation == 'prepare_update' else handlers[operation](**message.get('args', {}))
+                arguments = message.get('args', {})
+                if not isinstance(operation, str) or not isinstance(arguments, dict):
+                    raise ValueError('读取任务或处理指令失败。')
+                result = operations.prepare_update() if operation == 'prepare_update' else handlers[operation](**arguments)
                 reply = {'result': result}
             except ApiError as error:
                 reply = {'error': str(error), 'error_info': error.public()}
@@ -283,7 +315,7 @@ def serve(handlers):
             except (TypeError, AttributeError, ValueError) as error:
                 message = str(error) if isinstance(error, ValueError) else '读取任务或处理指令失败。'
                 reply = {'error': message, 'error_info': ApiError(message).public()}
-            except (OSError, sqlite3.Error):
+            except (OSError, sqlite3.Error, HTTPException):
                 error = ApiError('无法读取或保存文件。请检查数据目录、输出路径和可用空间。', 'engine_io')
                 reply = {'error': str(error), 'error_info': error.public()}
             if request_id is not None:
@@ -291,6 +323,15 @@ def serve(handlers):
             payload = json.dumps(reply, ensure_ascii=False)
             print(payload, flush=True)
             elapsed = monotonic() - started
+            if activity and isinstance(operation, str) and operation in handlers and operation not in (
+                    'status', 'operation_status', 'operation_start', 'activity_events'):
+                action = request_label(operation, arguments) if isinstance(arguments, dict) else operation
+                workbench_read = operation == 'workbench' and isinstance(arguments, dict) and arguments.get('body') is None
+                polling = workbench_read and action in (
+                    '/api/diagnostics/tool-install', '/api/jobs', '/api/jobs/:parameter')
+                if 'error' in reply or not polling:
+                    activity.record('operation_finished', operation=action, status='error' if 'error' in reply else 'ok',
+                                    error_code=reply.get('error_info', {}).get('code'), elapsed_ms=round(elapsed * 1000))
             if elapsed >= .25:
                 name = operation if isinstance(operation, str) and operation in handlers else 'unknown'
                 print('ipc {} {} {:.0f}ms {} bytes {}'.format(request_id, name, elapsed * 1000,

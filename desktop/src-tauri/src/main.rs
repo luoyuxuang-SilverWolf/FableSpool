@@ -399,6 +399,49 @@ async fn choose_tools(app: AppHandle) -> Result<Option<Value>, Value> {
 }
 
 #[tauri::command]
+async fn choose_tool_archive(app: AppHandle) -> Result<Option<Value>, Value> {
+    run_blocking(move || {
+        let Some(file) = app
+            .dialog()
+            .file()
+            .set_title("选择 Ollama ZIP 或 ComfyUI 便携 7z")
+            .add_filter("官方工具包", &["zip", "7z"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let source = file
+            .into_path()
+            .map_err(|error| ipc_error("invalid_request", &error.to_string()))?;
+        start_operation(&app, "install_tool_archive", json!({ "source": source })).map(Some)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn record_activity(app: AppHandle, events: Vec<Value>) -> Result<(), Value> {
+    run_blocking(move || call(&app, "activity_events", json!({ "events": events })).map(|_| ()))
+        .await
+}
+
+#[tauri::command]
+async fn export_activity(app: AppHandle) -> Result<Option<Value>, Value> {
+    run_blocking(move || {
+        let Some(destination) = pick_export_destination(&app, "FableSpool-activity.zip", true)?
+        else {
+            return Ok(None);
+        };
+        start_operation(
+            &app,
+            "export_activity",
+            json!({ "destination": destination }),
+        )
+        .map(Some)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn choose_blender(app: AppHandle) -> Result<Option<Value>, Value> {
     run_blocking(move || {
         let Some(file) = app
@@ -754,6 +797,9 @@ fn main() {
             workbench_request,
             engine_operation_status,
             choose_tools,
+            choose_tool_archive,
+            record_activity,
+            export_activity,
             choose_blender,
             choose_repair_model,
             migration_source,

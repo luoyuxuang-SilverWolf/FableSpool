@@ -1,7 +1,6 @@
 """Install verified Windows tool releases into a managed directory."""
 
 import hashlib
-import json
 import os
 import platform
 import re
@@ -14,6 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from zipfile import ZipFile
 
+from .tool_download import BLOCK_SIZE, download_archive
 from .workflow import tool_environment
 
 
@@ -22,7 +22,10 @@ BLENDER_VERSION = '4.5.16'
 BLENDER_FOLDER = f'blender-{BLENDER_VERSION}-windows-x64'
 BLENDER_RELEASE = 'https://download.blender.org/release/Blender4.5/'
 OLLAMA_VERSION = 'v0.40.4'
+OLLAMA_PACKAGE = 'ollama-windows-amd64.zip'
+OLLAMA_ASSET = (1469916992, '7485a1172f8527db4342a63521b9342fc466185ff0855da378cc864ecf6354cf')
 COMFY_VERSION = 'v0.47.0'
+COMFY_FILENAME = 'ComfyUI_windows_portable_{}.7z'
 COMFY_PACKAGES = {
     'nvidia_cu126': (1999512675, '62c91355ce9e69615ed3d9eac1fa84e59c1935d5a678610dd7f628121c4b82d9'),
     'nvidia': (2107960067, '8ab3f3f22161689436befe60fcc127a306577ab4eec3b524d0ef6ecd1aed8153'),
@@ -54,9 +57,10 @@ class OfficialRedirect(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def open_release(url):
+def open_release(url, headers=None):
+    headers = {'User-Agent': 'FableSpool-Tool-Setup', 'Accept-Encoding': 'identity', **(headers or {})}
     return build_opener(OfficialRedirect()).open(
-        Request(url, headers={'User-Agent': 'FableSpool-Tool-Setup'}), timeout=30)
+        Request(url, headers=headers), timeout=20)
 
 
 def read_metadata(url):
@@ -70,7 +74,7 @@ def read_metadata(url):
 def release(name, comfy_package):
     if name == 'comfy':
         size, digest = COMFY_PACKAGES[comfy_package]
-        filename = f'ComfyUI_windows_portable_{comfy_package}.7z'
+        filename = COMFY_FILENAME.format(comfy_package)
         return f'https://github.com/Comfy-Org/ComfyUI/releases/download/{COMFY_VERSION}/{filename}', size, digest
     if name == 'blender':
         filename = BLENDER_FOLDER + '.zip'
@@ -80,15 +84,8 @@ def release(name, comfy_package):
             if separator and entry.strip().lstrip('*') == filename and re.fullmatch('[a-f0-9]{64}', digest):
                 return BLENDER_RELEASE + filename, 398426797, digest
     if name == 'ollama':
-        filename = 'ollama-windows-amd64.zip'
-        url = f'https://github.com/ollama/ollama/releases/download/{OLLAMA_VERSION}/{filename}'
-        metadata = json.loads(read_metadata(f'https://api.github.com/repos/ollama/ollama/releases/tags/{OLLAMA_VERSION}'))
-        for item in metadata.get('assets', []):
-            digest = re.fullmatch('sha256:([a-f0-9]{64})', item.get('digest') or '')
-            if item.get('browser_download_url') == url and item.get('name') == filename and digest:
-                size = item.get('size')
-                if type(size) is int and 0 < size <= 5_000_000_000:
-                    return url, size, digest[1]
+        url = f'https://github.com/ollama/ollama/releases/download/{OLLAMA_VERSION}/{OLLAMA_PACKAGE}'
+        return url, *OLLAMA_ASSET
     raise ValueError('无法核对官方工具包的大小或 SHA-256，请稍后重试。')
 
 
@@ -110,7 +107,19 @@ def unpack(archive, destination):
         raise ValueError('Windows 无法解压 ComfyUI 工具包。请使用安装说明手动解压到 tools。') from None
 
 
-def install_tool(tools, name, comfy_package='nvidia_cu126', progress=None):
+def identify_archive(source):
+    size = source.stat().st_size
+    suffix = source.suffix.lower()
+    if suffix == '.zip' and size == OLLAMA_ASSET[0]:
+        return 'ollama', 'nvidia_cu126'
+    if suffix == '.7z':
+        for variant, (expected_size, _) in COMFY_PACKAGES.items():
+            if size == expected_size:
+                return 'comfy', variant
+    raise ValueError('请选择完整的 Ollama 官方 Windows x64 ZIP 或受支持的 ComfyUI 官方便携 7z。可在检测结果中下载匹配的原包。')
+
+
+def install_tool(tools, name, comfy_package='nvidia_cu126', progress=None, *, local_archive=None):
     if not supported():
         raise ValueError('工具自动下载目前支持 Windows x64。')
     storage = tools / RUNTIME_DIR
@@ -121,28 +130,35 @@ def install_tool(tools, name, comfy_package='nvidia_cu126', progress=None):
         raise ValueError('自动安装目录已有不完整的工具。请检查该目录或通过安装说明手动配置。')
     storage.mkdir(parents=True, exist_ok=True)
     url, size, checksum = release(name, comfy_package)
-    if shutil.disk_usage(storage).free < size * (5 if name == 'comfy' else 3):
+    filename = Path(urlsplit(url).path).name
+    cache = storage / 'downloads' / checksum
+    existing = 0
+    if local_archive is None and cache.is_dir():
+        existing = min(size, sum(path.stat().st_size for path in cache.iterdir()
+                                 if path.is_file() and path.suffix in ('.zip', '.7z', '.part', '.stream')))
+    if shutil.disk_usage(storage).free < size * (5 if name == 'comfy' else 3) - existing:
         raise ValueError('工具目录所在磁盘空间不足，请释放空间后重试。')
+    report = progress or (lambda *_: None)
+    if local_archive is None:
+        archive = download_archive(open_release, url, cache / filename, size, checksum, report)
     with TemporaryDirectory(prefix='install-', dir=storage) as temporary:
         staging = Path(temporary)
-        archive = staging / Path(urlsplit(url).path).name
-        digest = hashlib.sha256()
-        downloaded = 0
-        if progress:
-            progress('downloading', 0, size)
-        with open_release(url) as response, archive.open('xb') as output:
-            while block := response.read(1024 * 1024):
-                downloaded += len(block)
-                if downloaded > size:
-                    raise ValueError('工具下载大小超过官方记录。')
-                digest.update(block)
-                output.write(block)
-                if progress:
-                    progress('downloading', downloaded, size)
-        if downloaded != size or digest.hexdigest() != checksum:
-            raise ValueError('工具下载不完整或 SHA-256 校验失败。')
-        if progress:
-            progress('unpacking', size, size)
+        if local_archive is not None:
+            archive = staging / filename
+            copied = 0
+            digest = hashlib.sha256()
+            report('verifying', 0, size)
+            with local_archive.open('rb') as source, archive.open('xb') as output:
+                while block := source.read(BLOCK_SIZE):
+                    copied += len(block)
+                    if copied > size:
+                        raise ValueError('导入文件大小超过官方记录。')
+                    digest.update(block)
+                    output.write(block)
+                    report('verifying', copied, size)
+            if copied != size or digest.hexdigest() != checksum:
+                raise ValueError('导入的工具包 SHA-256 校验失败，请重新获取官方原包。')
+        report('unpacking', size, size)
         extracted = staging / 'files'
         extracted.mkdir()
         source = extracted
@@ -152,4 +168,6 @@ def install_tool(tools, name, comfy_package='nvidia_cu126', progress=None):
             if source is None:
                 raise ValueError('工具包缺少启动文件。')
         source.rename(destination)
+        if local_archive is None:
+            archive.unlink(missing_ok=True)
     return destination

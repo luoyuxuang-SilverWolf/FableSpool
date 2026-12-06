@@ -13,7 +13,8 @@ export type SettingsSection =
   | 'updates'
   | 'appearance'
   | 'data'
-  | 'archive';
+  | 'archive'
+  | 'logs';
 
 export interface ConfirmOptions {
   title: string;

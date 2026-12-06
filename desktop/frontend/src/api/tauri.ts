@@ -324,6 +324,20 @@ export const desktopCommands = {
     return await invokeTauri<{ path: string } | null>('choose_tools');
   },
 
+  async chooseToolArchive(): Promise<{ tool: 'ollama' | 'comfy' } | null> {
+    const reply = await invokeTauri<OperationStartReply | null>('choose_tool_archive');
+    return reply?.operation_id ? await waitForEngineOperation(reply.operation_id) : null;
+  },
+
+  recordActivity(events: { kind: string; area: string; section: string; action: string }[]): Promise<void> {
+    return invokeTauri('record_activity', { events });
+  },
+
+  async exportActivity(): Promise<{ files: number } | null> {
+    const reply = await invokeTauri<OperationStartReply | null>('export_activity');
+    return reply?.operation_id ? await waitForEngineOperation(reply.operation_id) : null;
+  },
+
   async chooseBlender() {
     return await invokeTauri<{ path: string } | null>('choose_blender');
   },

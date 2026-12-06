@@ -6,6 +6,7 @@ import {
   Database,
   Download,
   FileBox,
+  FileText,
   Palette,
   Search,
   SlidersHorizontal,
@@ -22,6 +23,7 @@ import { AppearanceSection } from './AppearanceSection';
 import { StorageMigrationSection } from './StorageMigrationSection';
 import { ArchiveSection } from './ArchiveSection';
 import { UpdatesSection } from './UpdatesSection';
+import { ActivityLogSection } from './ActivityLogSection';
 
 interface NavEntry {
   id: SettingsSection;
@@ -102,6 +104,12 @@ const NAV_GROUPS: Array<{ title?: string; items: NavEntry[] }> = [
         label: '归档',
         keywords: '归档 保存记录 历史密钥 旧任务 导入 打印记录',
         icon: Archive,
+      },
+      {
+        id: 'logs',
+        label: '操作日志',
+        keywords: '离线日志 诊断 排查 导出 ZIP',
+        icon: FileText,
       },
     ],
   },
@@ -214,6 +222,7 @@ export function SettingsStudio() {
             {section === 'updates' && <UpdatesSection />}
             {section === 'data' && <StorageMigrationSection />}
             {section === 'archive' && <ArchiveSection />}
+            {section === 'logs' && <ActivityLogSection />}
           </div>
         </main>
       )}
