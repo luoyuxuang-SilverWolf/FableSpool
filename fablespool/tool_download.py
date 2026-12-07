@@ -6,6 +6,7 @@ from http.client import HTTPException
 from threading import Lock
 from time import sleep
 
+from .support_diagnostics import diagnostic, error_fields
 
 CHUNK_SIZE = 16 * 1024 * 1024
 BLOCK_SIZE = 1024 * 1024
@@ -41,6 +42,7 @@ def download_archive(open_release, url, archive, size, digest, report):
             if response.status == 206:
                 checked_range(response, 0, 0, size)
             elif response.status == 200:
+                diagnostic('tool_transfer', phase='downloading', download_mode='stream', resumed_bytes=0, total=size)
                 download_stream(response, stream, size, 0, report)
             else:
                 raise OSError('官方下载服务器未返回有效的工具包。')
@@ -53,11 +55,14 @@ def download_archive(open_release, url, archive, size, digest, report):
                     completed = 0
                 else:
                     checked_range(response, completed, size - 1, size)
+                diagnostic('tool_transfer', phase='downloading', download_mode='stream', resumed_bytes=completed, total=size)
                 download_stream(response, stream, size, completed, report)
         stream.replace(archive)
 
     if not archive.is_file():
         completed = sum(part.stat().st_size for part, _, _ in parts if part.is_file())
+        resumed = completed
+        retry_count = 0
         lock = Lock()
         report('downloading', completed, size)
 
@@ -68,6 +73,7 @@ def download_archive(open_release, url, archive, size, digest, report):
                 report('downloading', completed, size)
 
         def download_part(item):
+            nonlocal retry_count
             part, start, end = item
             for attempt in range(3):
                 offset = part.stat().st_size if part.is_file() else 0
@@ -83,17 +89,26 @@ def download_archive(open_release, url, archive, size, digest, report):
                 except (OSError, HTTPException):
                     if attempt == 2:
                         raise
+                    with lock:
+                        retry_count += 1
                     sleep(attempt + 0.5)
 
-        with ThreadPoolExecutor(max_workers=6, thread_name_prefix='tool-download') as executor:
-            futures = [executor.submit(download_part, item) for item in parts]
-            try:
-                for future in futures:
-                    future.result()
-            except BaseException:
-                for future in futures:
-                    future.cancel()
-                raise
+        try:
+            with ThreadPoolExecutor(max_workers=6, thread_name_prefix='tool-download') as executor:
+                futures = [executor.submit(download_part, item) for item in parts]
+                try:
+                    for future in futures:
+                        future.result()
+                except BaseException:
+                    for future in futures:
+                        future.cancel()
+                    raise
+        except (OSError, HTTPException, ValueError) as error:
+            diagnostic('tool_transfer', phase='downloading', status='failed', download_mode='ranges', total=size,
+                       resumed_bytes=resumed, downloaded=completed, retry_count=retry_count, **error_fields(error))
+            raise
+        diagnostic('tool_transfer', phase='downloading', status='ok', download_mode='ranges', total=size,
+                   resumed_bytes=resumed, downloaded=completed, retry_count=retry_count)
         staged = archive.with_suffix('.joining')
         with staged.open('wb') as output:
             for part, _, _ in parts:
@@ -109,6 +124,7 @@ def download_archive(open_release, url, archive, size, digest, report):
         part.unlink(missing_ok=True)
     if not valid:
         archive.unlink()
+        diagnostic('tool_transfer', phase='verifying', status='failed', error_code='tool_archive_checksum', total=size)
         raise ValueError('工具包不完整或 SHA-256 校验失败。请重新下载。')
     return archive
 

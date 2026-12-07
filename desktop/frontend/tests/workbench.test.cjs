@@ -174,3 +174,63 @@ test('environment progress reconnects to a running download after leaving the to
   await tick();
   returned.unmount();
 });
+
+test('activity preview follows new entries and holds the view when reading older logs', async (t) => {
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  const originalWindow = global.window;
+  let timer;
+  global.window = { setTimeout: (next) => { timer = next; return 1; }, clearTimeout: () => {} };
+  t.after(() => { global.window = originalWindow; });
+  const initial = { key: 'file:0', time: '2026-12-07T12:00:00Z', event: 'desktop_started' };
+  let response = [initial];
+  const slots = [];
+  let hookIndex = 0;
+  let effects = [];
+  let layoutEffects = [];
+  const scroller = { scrollHeight: 400, clientHeight: 100, scrollTop: 0 };
+  const { ActivityLogSection } = loadModule('features/settings/ActivityLogSection.tsx', {
+    react: {
+      useState: (initialValue) => {
+        const index = hookIndex++;
+        if (!(index in slots)) slots[index] = initialValue;
+        return [slots[index], (value) => { slots[index] = value; }];
+      },
+      useRef: (initialValue) => {
+        const index = hookIndex++;
+        return slots[index] ??= { current: initialValue };
+      },
+      useEffect: (effect) => effects.push(effect),
+      useLayoutEffect: (effect) => layoutEffects.push(effect),
+    },
+    '@/api/tauri': { desktopCommands: { activityPreview: async () => response } },
+    '@/stores/layout': { useLayoutStore: (select) => select({ diagnosticFocus: null, pushToast: () => {} }) },
+  });
+  const render = () => {
+    effects = [];
+    layoutEffects = [];
+    hookIndex = 0;
+    const view = ActivityLogSection();
+    const log = elements(view).find((item) => item.props['aria-label'] === '操作日志实时预览');
+    log.props.ref.current = scroller;
+    layoutEffects.forEach((effect) => effect());
+    return { view, log };
+  };
+  render();
+  const unmount = effects[0]();
+  await tick();
+  const opened = render();
+  assert.match(renderedText(opened.view), /应用启动/);
+  assert.equal(scroller.scrollTop, 400);
+
+  scroller.scrollTop = 20;
+  opened.log.props.onScroll();
+  response = [initial, { ...initial, key: 'file:70', event: 'tool_setup', tool: 'ComfyUI', phase: 'completed' }];
+  await timer();
+  const older = render();
+  assert.doesNotMatch(renderedText(older.log), /ComfyUI/);
+  assert.equal(scroller.scrollTop, 20);
+  elements(older.view).find((item) => item.type === 'button' && renderedText(item) === '回到最新').props.onClick();
+  assert.match(renderedText(render().log), /ComfyUI/);
+  assert.equal(scroller.scrollTop, 400);
+  unmount();
+});

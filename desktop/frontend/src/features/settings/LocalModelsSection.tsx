@@ -17,6 +17,7 @@ import { queryKeys, useLocalModels } from '@/api/queries';
 import { useLayoutStore } from '@/stores/layout';
 import { usePreferencesStore } from '@/stores/preferences';
 import { Switch } from '@/components/ui/Switch';
+import { DiagnosticActions } from '@/components/ui/DiagnosticActions';
 import type { LocalModelRecord } from '@/types/api';
 
 function formatBytes(bytes?: number): string {
@@ -203,6 +204,7 @@ export function LocalModelsSection() {
               )}
 
               {m.error && <p className="text-xs text-[var(--danger)] leading-relaxed">{m.error}</p>}
+              {m.error && m.diagnostic_id && <DiagnosticActions caseId={m.diagnostic_id} />}
               {validation?.message && <p className="text-xs text-[var(--ink-soft)]">{validation.message}</p>}
 
               {/* Bottom Full-Width Action Bar — Exact match to Image #3 */}

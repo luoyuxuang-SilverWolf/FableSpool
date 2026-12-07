@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .artifacts import write_json
 from .diagnostics import windows_app_paths
+from .support_diagnostics import diagnostic, error_fields
 from .tool_install import REQUIRED_FILES, RUNTIME_DIR, ready
 from .workflow import WORKERS, tool_environment
 
@@ -40,10 +41,14 @@ def managed_service_files(settings, name):
 
 
 def start_local_service(executable, arguments, cwd, port, log_path, overrides=None):
+    tool = 'ollama' if port == 11434 else 'comfy'
     if not executable.is_file():
+        diagnostic('tool_service', tool=tool, port=port, phase='startup', status='failed', error_code='tool_missing')
         return None
     try:
         with socket.create_connection(('127.0.0.1', port), timeout=.3):
+            diagnostic('tool_service', tool=tool, port=port, phase='startup', status='checking',
+                       port_open=True, error_code='port_in_use')
             return None
     except OSError:
         pass
@@ -56,6 +61,8 @@ def start_local_service(executable, arguments, cwd, port, log_path, overrides=No
                 stdout=log, stderr=subprocess.STDOUT, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             )
     except OSError as error:
+        evidence = {**error_fields(error), 'error_code': 'tool_not_executable'}
+        diagnostic('tool_service', tool=tool, port=port, phase='startup', status='failed', **evidence)
         print('FableSpool: {}: {}'.format(log_path.name, type(error).__name__), file=sys.stderr, flush=True)
         return None
 
@@ -99,7 +106,13 @@ def local_services(settings, logs=None, *, planning=True, geometry=True):
                                                            'FABLE_GEOMETRY_SCRIPT': str(WORKERS / 'hunyuan.py')},
                     ))
                 except OSError as error:
+                    diagnostic('tool_service', tool='comfy', port=port, phase='startup', status='failed',
+                               **{**error_fields(error), 'error_code': 'tool_permission_denied'})
                     print('FableSpool: ComfyUI 工作目录: {}'.format(type(error).__name__), file=sys.stderr, flush=True)
+            else:
+                missing = [name for path, name in zip((python, script), REQUIRED_FILES['comfy']) if not path.is_file()]
+                diagnostic('tool_service', tool='comfy', port=port, phase='startup', status='failed',
+                           error_code='tool_missing', missing_files=missing)
         yield [process for process in processes if process is not None]
     finally:
         for process in processes:

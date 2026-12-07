@@ -180,6 +180,7 @@ def main():
     parser.add_argument('--job-tools', type=Path, help=argparse.SUPPRESS)
     parser.add_argument('--job-blender', help=argparse.SUPPRESS)
     parser.add_argument('--job-freecad', help=argparse.SUPPRESS)
+    parser.add_argument('--job-diagnostics', type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.local_job:
         from .local_task import run_local_child
@@ -215,7 +216,7 @@ def main():
                                 configure_export_location=production.exports.configure,
                                 prepare_update=production.prepare_update)
                 activity = production.activity
-                handlers.update(activity_events=activity.ui, export_activity=activity.export)
+                handlers.update(activity_events=activity.ui, activity_preview=activity.preview, export_activity=activity.export)
                 migration = production.migration
                 handlers.update(migration_status=migration.status,
                                 migration_scan=partial(migration.perform, migration.inspect),
@@ -324,11 +325,12 @@ def serve(handlers, activity=None):
             print(payload, flush=True)
             elapsed = monotonic() - started
             if activity and isinstance(operation, str) and operation in handlers and operation not in (
-                    'status', 'operation_status', 'operation_start', 'activity_events'):
+                    'status', 'operation_status', 'operation_start', 'activity_events', 'activity_preview'):
                 action = request_label(operation, arguments) if isinstance(arguments, dict) else operation
                 workbench_read = operation == 'workbench' and isinstance(arguments, dict) and arguments.get('body') is None
-                polling = workbench_read and action in (
-                    '/api/diagnostics/tool-install', '/api/jobs', '/api/jobs/:parameter')
+                polling = workbench_read and (action in (
+                    '/api/config', '/api/diagnostics/tool-install', '/api/jobs', '/api/jobs/:parameter',
+                    '/api/local-models', '/api/repair') or action.endswith(('/live', '/progress')))
                 if 'error' in reply or not polling:
                     activity.record('operation_finished', operation=action, status='error' if 'error' in reply else 'ok',
                                     error_code=reply.get('error_info', {}).get('code'), elapsed_ms=round(elapsed * 1000))

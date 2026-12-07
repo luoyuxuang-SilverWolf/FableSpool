@@ -39,6 +39,7 @@ interface LayoutState {
   area: WorkspaceArea;
   previousWorkbench: 'generate' | 'repair';
   settingsSection: SettingsSection;
+  diagnosticFocus: string | null;
 
   // Generation workbench state
   selectedJobId: string | null;
@@ -66,6 +67,7 @@ interface LayoutState {
   openSettings: (section?: SettingsSection) => void;
   closeSettings: () => void;
   setSettingsSection: (section: SettingsSection) => void;
+  setDiagnosticFocus: (id: string | null) => void;
 
   setSelectedJobId: (id: string | null) => void;
   setGenerateTab: (tab: GenerateInspectorTab) => void;
@@ -92,6 +94,7 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
   area: 'generate',
   previousWorkbench: 'generate',
   settingsSection: 'providers',
+  diagnosticFocus: null,
 
   selectedJobId: null,
   generateTab: 'compose',
@@ -129,6 +132,7 @@ export const useLayoutStore = create<LayoutState>((set, get) => ({
     })),
 
   setSettingsSection: (settingsSection) => set({ settingsSection }),
+  setDiagnosticFocus: (diagnosticFocus) => set({ diagnosticFocus }),
 
   setSelectedJobId: (selectedJobId) => set({ selectedJobId }),
   setGenerateTab: (generateTab) => set({ generateTab }),

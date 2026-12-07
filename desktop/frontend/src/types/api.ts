@@ -73,6 +73,7 @@ export interface AppConfig {
 }
 
 export interface DiagnosticCheck {
+  diagnostic_id?: string;
   id: string;
   label: string;
   status: 'ok' | 'ready' | 'missing_config' | 'unreachable' | 'starting' | 'start_failed' | 'error' | string;
@@ -94,8 +95,37 @@ export interface DiagnosticsResponse {
     tools: string;
     ollama: string;
     comfy: string;
+    blender?: string | null;
     warning?: string;
   };
+}
+
+export interface ActivityLogEntry {
+  key: string;
+  time: string;
+  event: string;
+  kind?: string;
+  area?: string;
+  section?: string;
+  action?: string;
+  operation?: string;
+  status?: string;
+  tool?: string;
+  phase?: string;
+  error_code?: string | null;
+  error_type?: string;
+  elapsed_ms?: number;
+  component?: string;
+  case_id?: string;
+  job_id?: string;
+  check?: string;
+  previous_phase?: string;
+  stage?: string;
+  repeat_count?: number;
+  retry_count?: number;
+  http_status?: number;
+  exit_code?: number;
+  missing_files?: string[];
 }
 
 export interface JobRequestSpec {
@@ -438,6 +468,7 @@ export interface CloudHistoryDetail extends CloudHistoryEntry {
 }
 
 export interface LocalModelRecord {
+  diagnostic_id?: string | null;
   id: string;
   label: string;
   description?: string;

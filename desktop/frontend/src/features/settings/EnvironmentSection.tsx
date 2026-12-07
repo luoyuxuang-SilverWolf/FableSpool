@@ -8,29 +8,31 @@ import { useLayoutStore } from '@/stores/layout';
 import { BrandAvatar } from '@/components/ui/BrandAvatar';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
 import { StatusBadge } from '@/components/ui/StatusBadge';
+import { DiagnosticActions } from '@/components/ui/DiagnosticActions';
 import type { DiagnosticsResponse, ExecutionMode, TaskKind } from '@/types/api';
 import { useGenerationModels } from '@/features/generate/generationModels';
 import { useGenerateDraftStore } from '@/stores/generateDraft';
 
 interface ToolInstallProgress {
   tool: 'ollama' | 'comfy' | 'blender';
-  phase: 'checking' | 'downloading' | 'verifying' | 'unpacking' | 'configuring' | 'completed' | 'failed';
+  phase: 'checking' | 'downloading' | 'verifying' | 'unpacking' | 'recovering' | 'configuring' | 'completed' | 'failed';
   downloaded: number;
   total: number;
   error?: string;
+  diagnostic_id?: string;
 }
 
 const TOOL_NAMES = { ollama: 'Ollama', comfy: 'ComfyUI', blender: 'Blender' };
 const INSTALL_PHASE = {
   checking: '核对工具包', downloading: '下载中', verifying: '校验中', unpacking: '解压中',
-  configuring: '配置中', completed: '配置完成', failed: '配置未完成',
+  recovering: '备份不完整的工具目录', configuring: '配置中', completed: '配置完成', failed: '配置未完成',
 };
 
 const useEnvironmentState = create(() => ({
   mode: null as ExecutionMode | null, kind: null as TaskKind | null,
   localModel: '', cloudModel: '', checking: false, repairing: false, pickingTools: false, importing: false,
   comfyPackage: 'nvidia_cu126', toolProgress: null as ToolInstallProgress | null,
-  candidates: {} as Record<string, string>, result: null as DiagnosticsResponse | null, error: '',
+  candidates: {} as Record<string, string>, result: null as DiagnosticsResponse | null, error: '', errorDiagnostic: null as string | null,
 }));
 
 function installing(progress: ToolInstallProgress | null) {
@@ -45,7 +47,7 @@ export function EnvironmentSection() {
 
   const state = useEnvironmentState();
   const { localModel, cloudModel, checking, repairing, pickingTools, importing, comfyPackage, toolProgress,
-    candidates, result, error } = state;
+    candidates, result, error, errorDiagnostic } = state;
   const mode = state.mode ?? useGenerateDraftStore.getState().mode;
   const kind = state.kind ?? useGenerateDraftStore.getState().kind;
   const update = useEnvironmentState.setState;
@@ -65,8 +67,10 @@ export function EnvironmentSection() {
     item.repair_action && !item.repair_label && !pathRequired(item) ? [item.repair_action] : []) ?? [];
 
   const reportError = (title: string, err: unknown) => {
-    const message = normalizeError(err).message;
-    update({ error: message });
+    const normalized = normalizeError(err);
+    const message = normalized.message;
+    const caseId = normalized.details?.diagnostic_id;
+    update({ error: message, errorDiagnostic: typeof caseId === 'string' ? caseId : null });
     pushToast({ kind: 'error', title, detail: message });
   };
 
@@ -166,7 +170,18 @@ export function EnvironmentSection() {
       const actions = checked.checks.flatMap((item) =>
         ids.includes(item.id) && item.repair_action && !pathRequired(item) &&
         (!blenderOnly || item.repair_action === 'blender') ? [item.repair_action] : []);
-      if (actions.length > 0) await repair(actions, checked);
+      if (actions.length > 0) {
+        await repair(actions, checked);
+      } else if (blenderOnly) {
+        const blender = checked.checks.find((item) => item.id === 'blender');
+        if ((blender?.candidates?.length ?? 0) > 1) {
+          pushToast({ kind: 'info', title: '找到多个 Blender，请在诊断结果中选择版本' });
+        } else if (blender?.status === 'ready') {
+          pushToast({ kind: 'success', title: '当前 Blender 已通过检查' });
+        } else {
+          pushToast({ kind: 'info', title: '未找到可用的 Blender，请选择安装文件夹' });
+        }
+      }
     } catch (error) {
       reportError('工具配置失败', error);
     } finally {
@@ -191,10 +206,10 @@ export function EnvironmentSection() {
     }
   };
 
-  const chooseBlender = async () => {
+  const chooseBlender = async (folder: boolean) => {
     update({ pickingTools: true, error: '' });
     try {
-      if (await desktopCommands.chooseBlender()) {
+      if (await desktopCommands.chooseBlender(folder)) {
         update({ result: await workbenchRequest<DiagnosticsResponse>(`/api/diagnostics?${scenario}`) });
         await qc.invalidateQueries({ queryKey: queryKeys.config });
         pushToast({ kind: 'success', title: 'Blender 已配置' });
@@ -327,8 +342,12 @@ export function EnvironmentSection() {
             <span>{Math.floor(toolProgress.downloaded * 100 / toolProgress.total)}%</span>
           </div>}
           {toolProgress.error && <span className="text-xs text-[var(--danger)]">{toolProgress.error}</span>}
+          {toolProgress.phase === 'failed' && toolProgress.diagnostic_id && <DiagnosticActions caseId={toolProgress.diagnostic_id} />}
         </div>}
-        {error && <div role="alert" className="settings-row text-xs text-[var(--danger)]">{error}</div>}
+        {error && <div role="alert" className="settings-row text-xs text-[var(--danger)]">
+          <span>{error}</span>
+          {errorDiagnostic && <DiagnosticActions caseId={errorDiagnostic} />}
+        </div>}
 
         {kind === 'figurine' && <div className="settings-row">
           <label htmlFor="diagnostic-model" className="text-[13.5px] text-[var(--ink)]">诊断模型</label>
@@ -347,7 +366,7 @@ export function EnvironmentSection() {
             <BrandAvatar brand="blender" size="sm" />
             <div>
               <div className="text-[13px] font-medium text-[var(--ink)]">Blender 网格处理与打印修复引擎</div>
-              <div className="text-xs text-[var(--muted)]">要求 Blender 4.3+，可识别本机安装或手动选择路径。</div>
+              <div className="text-xs text-[var(--muted)]">要求 Blender 4.3+，支持 Steam 安装和手动选择安装文件夹。</div>
             </div>
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2">
@@ -356,7 +375,9 @@ export function EnvironmentSection() {
             <button type="button" className="studio-btn py-1 px-2 text-xs" disabled={busy}
               onClick={() => void configureTools(true)}>自动配置</button>
             <button type="button" className="studio-btn py-1 px-2 text-xs" disabled={busy}
-              data-log-action="select-blender" onClick={() => void chooseBlender()}>选择 Blender</button>
+              data-log-action="select-blender" onClick={() => void chooseBlender(true)}>选择安装文件夹</button>
+            <button type="button" className="studio-btn py-1 px-2 text-xs" disabled={busy}
+              data-log-action="select-blender" onClick={() => void chooseBlender(false)}>选择 blender.exe</button>
           </div>
         </div>
 
@@ -381,6 +402,7 @@ export function EnvironmentSection() {
             { label: '工具目录 (tools)', val: result.environment.tools },
             { label: 'Ollama 服务', val: result.environment.ollama },
             { label: 'ComfyUI 服务', val: result.environment.comfy },
+            { label: 'Blender 程序', val: result.environment.blender ?? '未配置' },
           ].map((row) => (
             <div key={row.label} className="settings-row">
               <span className="text-xs text-[var(--muted)] shrink-0">{row.label}</span>
@@ -408,6 +430,7 @@ export function EnvironmentSection() {
                 <div className="text-[13px] font-medium text-[var(--ink)]">{chk.label}</div>
                 <div className="text-xs text-[var(--muted)] mt-0.5">{chk.message}</div>
                 {result.repair_errors?.[chk.id] && <div className="text-xs text-[var(--danger)] mt-1">{result.repair_errors[chk.id]}</div>}
+                {chk.diagnostic_id && <div className="mt-1.5"><DiagnosticActions caseId={chk.diagnostic_id} /></div>}
                 {(chk.candidates?.length ?? 0) > 1 && (
                   <select className="studio-select mt-2 w-full text-xs" aria-label={`选择 ${chk.label} 路径`}
                     disabled={busy} value={candidates[chk.id] ?? ''} onChange={(event) =>

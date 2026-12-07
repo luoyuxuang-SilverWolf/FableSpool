@@ -3,6 +3,7 @@
 from datetime import datetime, timedelta, timezone
 
 from .cloud_models import CLOUD_MODELS, FILE_PROVIDERS
+from .support_diagnostics import diagnostic
 
 
 CLOUD_LANES = ('local', 'cloud')
@@ -70,6 +71,7 @@ class CloudRun:
         if save:
             self.persist()
         if changed:
+            diagnostic('cloud_stage', phase=phase)
             self.emit(CLOUD_PHASES[phase])
 
     def defer(self, seconds):
@@ -86,5 +88,7 @@ class CloudRun:
         self.state['transient_failures'] = failures
         if failures <= 4:
             delay = max(min(60, 5 * 2 ** failures), retry_after or 0)
+            diagnostic('cloud_stage', phase=self.state.get('phase'), status='waiting', retry_count=failures,
+                       next_retry_seconds=delay, remote_known=True)
             self.emit('云端连接暂时中断，{} 秒后续查原任务。'.format(delay))
             self.defer(delay)

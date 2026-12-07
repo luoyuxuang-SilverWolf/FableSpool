@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from .jobs import CLOUD_MODELS, FILE_CLOUD_MODELS, LOCAL_CUSTOM, LOCAL_TRIPOSR
 from .model_catalog import LOCAL_TRIPOSG
+from .support_diagnostics import error_fields
 from .tool_install import RUNTIME_DIR
 from .workflow import HUNYUAN_MODELS, WorkflowError, json_api, tool_environment
 
@@ -31,7 +32,8 @@ def tool_candidates(name, tools, *, installed=True):
     found = {p.resolve() for root in (tools, *locations) for pattern in patterns
              for p in root.glob(pattern) if p.is_file()}
     registry_paths = windows_app_paths(executable + '.exe') if installed else ()
-    for candidate in (*registry_paths, shutil.which(executable) if installed else None,
+    steam_paths = steam_blender_paths() if installed and name == 'blender' else ()
+    for candidate in (*registry_paths, *steam_paths, shutil.which(executable) if installed else None,
                       tools / (executable + '.exe'), tools / RUNTIME_DIR / name / (executable + '.exe')):
         if candidate and Path(candidate).is_file():
             found.add(Path(candidate).resolve())
@@ -39,25 +41,41 @@ def tool_candidates(name, tools, *, installed=True):
 
 
 def windows_app_paths(executable):
+    return windows_registry_paths(r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths' + '\\' + executable, '')
+
+
+def steam_blender_paths():
+    installs = windows_registry_paths(
+        r'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App 365670', 'InstallLocation')
+    clients = windows_registry_paths(r'SOFTWARE\Valve\Steam', 'SteamPath', 'InstallPath')
+    roots = [Path(path) for path in installs]
+    roots.extend(Path(path) / 'steamapps/common/Blender' for path in clients)
+    return [root / 'blender.exe' for root in roots if root.is_absolute()]
+
+
+def windows_registry_paths(key_path, *value_names):
     if os.name != 'nt':
         return []
     import winreg
     paths = set()
-    app_path = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\\' + executable
     for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
         for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
             try:
-                with winreg.OpenKey(root, app_path, access=winreg.KEY_READ | view) as key:
-                    value, _ = winreg.QueryValueEx(key, '')
-                    if isinstance(value, str):
-                        paths.add(os.path.expandvars(value.strip().strip('"')))
+                with winreg.OpenKey(root, key_path, access=winreg.KEY_READ | view) as key:
+                    for name in value_names:
+                        try:
+                            value, _ = winreg.QueryValueEx(key, name)
+                        except OSError:
+                            continue
+                        if isinstance(value, str) and value.strip():
+                            paths.add(os.path.expandvars(value.strip().strip('"')))
             except OSError:
                 continue
     return sorted(paths)
 
 
-def check(identifier, label, status, message):
-    return {'id': identifier, 'label': label, 'status': status, 'message': message}
+def check(identifier, label, status, message, **evidence):
+    return {'id': identifier, 'label': label, 'status': status, 'message': message, **evidence}
 
 
 def service_check(identifier, label, endpoint, expected_field, expected_type):
@@ -65,10 +83,12 @@ def service_check(identifier, label, endpoint, expected_field, expected_type):
         payload = json_api(endpoint, local=True, timeout=2)
     except WorkflowError as error:
         if error.code == 'endpoint_unreachable':
-            return check(identifier, label, 'unreachable', '启动本机服务并核对端口后重试。'), None
-        return check(identifier, label, 'invalid_response', str(error)), None
+            return check(identifier, label, 'unreachable', '启动本机服务并核对端口后重试。',
+                         error_code=error.code), None
+        return check(identifier, label, 'invalid_response', str(error), **error_fields(error)), None
     if not isinstance(payload.get(expected_field), expected_type):
-        return check(identifier, label, 'invalid_response', '请确认该端口由预期的模型服务提供。'), None
+        return check(identifier, label, 'invalid_response', '请确认该端口由预期的模型服务提供。',
+                     error_code='service_invalid_response'), None
     return check(identifier, label, 'ready', '本机服务已响应。'), payload[expected_field]
 
 
@@ -115,23 +135,29 @@ def comfy_checks(settings, model):
 def tool_check(name, configured, variable):
     identifier = name.lower()
     if not configured:
-        return check(identifier, name, 'missing_config', '请设置 {} 或将程序加入 PATH。'.format(variable))
+        return check(identifier, name, 'missing_config', '请设置 {} 或将程序加入 PATH。'.format(variable),
+                     error_code='tool_missing')
     path = shutil.which(configured)
     if not path and Path(configured).is_file():
         path = str(Path(configured).absolute())
     if not path:
-        return check(identifier, name, 'not_executable', '可执行文件不存在，请检查 {}。'.format(variable))
+        return check(identifier, name, 'not_executable', '可执行文件不存在，请检查 {}。'.format(variable),
+                     error_code='tool_missing')
     try:
         result = subprocess.run([path, '--version'], check=True, timeout=6, stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=tool_environment(),
                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    except (OSError, subprocess.SubprocessError):
-        return check(identifier, name, 'not_executable', '程序无法启动或版本命令未正常退出。')
+    except (OSError, subprocess.SubprocessError) as error:
+        evidence = error_fields(error)
+        evidence['error_code'] = 'tool_timeout' if isinstance(error, subprocess.TimeoutExpired) else 'tool_not_executable'
+        return check(identifier, name, 'not_executable', '程序无法启动或版本命令未正常退出。', **evidence)
     if identifier == 'blender':
         version = re.search(rb'^Blender (\d+)\.(\d+)(?:\.(\d+))?', result.stdout, re.MULTILINE)
         if not version or (int(version[1]), int(version[2])) < (4, 3):
-            return check(identifier, name, 'invalid_config', '请使用 Blender 4.3 或更高版本。')
-        return check(identifier, name, 'ready', 'Blender {} 已验证。'.format(version[0].decode().split(' ', 1)[1]))
+            return check(identifier, name, 'invalid_config', '请使用 Blender 4.3 或更高版本。',
+                         error_code='tool_version_unsupported', version=version[0].decode()[8:] if version else None)
+        confirmed = version[0].decode()[8:]
+        return check(identifier, name, 'ready', 'Blender {} 已验证。'.format(confirmed), version=confirmed)
     return check(identifier, name, 'ready', '可执行文件能正常启动。')
 
 

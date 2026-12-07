@@ -6,6 +6,7 @@ import { queryKeys, useRepairDetail, useRepairProgress } from '@/api/queries';
 import { useLayoutStore, type RepairInspectorTab } from '@/stores/layout';
 import { usePreferencesStore } from '@/stores/preferences';
 import { SegmentedControl } from '@/components/ui/SegmentedControl';
+import { DiagnosticActions } from '@/components/ui/DiagnosticActions';
 import { progressTime } from '@/components/ui/progressTime';
 import { ModelViewport } from '@/viewer/ModelViewport';
 import type { OrbitSnapshot } from '@/viewer/ThreeViewportEngine';
@@ -248,6 +249,7 @@ export function RepairWorkbench() {
               </span>
               {pct !== undefined && <span className="font-mono-num text-[var(--muted)]">{pct}%</span>}
             </div>
+            {operation?.state === 'failed' && <DiagnosticActions caseId={project.id} />}
             {isRunning && <div className="h-1.5 w-full rounded-full bg-[var(--surface-2)] overflow-hidden" role="progressbar" aria-label="修复进度" aria-valuenow={pct}>
               <div
                 className={`h-full bg-[var(--accent)] ${pct === undefined ? 'animate-pulse' : 'transition-all duration-300'}`}

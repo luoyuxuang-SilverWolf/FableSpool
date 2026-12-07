@@ -11,8 +11,11 @@ from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
 from zipfile import ZipFile
 
+from .queue_runner import worker_lock
+from .support_diagnostics import diagnostic, error_fields, tool_evidence
 from .tool_download import BLOCK_SIZE, download_archive
 from .workflow import tool_environment
 
@@ -39,6 +42,12 @@ REQUIRED_FILES = {
 }
 DOWNLOAD_HOSTS = {'download.blender.org', 'github.com', 'api.github.com',
                   'release-assets.githubusercontent.com', 'objects.githubusercontent.com'}
+
+
+class ToolInstallError(ValueError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
 
 
 def supported():
@@ -101,10 +110,12 @@ def unpack(archive, destination):
     tar = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'tar.exe'
     try:
         subprocess.run([str(tar), '-xf', str(archive), '-C', str(destination)], check=True, timeout=600,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                        env=tool_environment(), creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError('Windows 无法解压 ComfyUI 工具包。请使用安装说明手动解压到 tools。') from None
+    except (OSError, subprocess.SubprocessError) as error:
+        diagnostic('tool_setup', phase='unpacking', status='failed', **error_fields(error),
+                   evidence=tool_evidence(getattr(error, 'stderr', None)))
+        raise ToolInstallError('Windows 无法解压 ComfyUI 工具包。请重新获取完整原包后重试。', 'tool_archive_unpack') from None
 
 
 def identify_archive(source):
@@ -116,19 +127,29 @@ def identify_archive(source):
         for variant, (expected_size, _) in COMFY_PACKAGES.items():
             if size == expected_size:
                 return 'comfy', variant
-    raise ValueError('请选择完整的 Ollama 官方 Windows x64 ZIP 或受支持的 ComfyUI 官方便携 7z。可在检测结果中下载匹配的原包。')
+    raise ToolInstallError('请选择完整的 Ollama 官方 Windows x64 ZIP 或受支持的 ComfyUI 官方便携 7z。'
+                           '可在检测结果中下载匹配的原包。', 'tool_archive_unsupported')
 
 
 def install_tool(tools, name, comfy_package='nvidia_cu126', progress=None, *, local_archive=None):
     if not supported():
-        raise ValueError('工具自动下载目前支持 Windows x64。')
+        raise ToolInstallError('工具自动下载目前支持 Windows x64。', 'tool_platform_unsupported')
     storage = tools / RUNTIME_DIR
     destination = storage / name
     if ready(destination, name):
         return destination
-    if destination.exists():
-        raise ValueError('自动安装目录已有不完整的工具。请检查该目录或通过安装说明手动配置。')
     storage.mkdir(parents=True, exist_ok=True)
+    try:
+        with worker_lock(storage):
+            if ready(destination, name):
+                return destination
+            return install_runtime(destination, name, comfy_package, progress, local_archive)
+    except SystemExit:
+        raise ToolInstallError('另一个 FableSpool 实例正在安装工具，请稍后重试。', 'tool_storage_busy') from None
+
+
+def install_runtime(destination, name, comfy_package, progress, local_archive):
+    storage = destination.parent
     url, size, checksum = release(name, comfy_package)
     filename = Path(urlsplit(url).path).name
     cache = storage / 'downloads' / checksum
@@ -136,8 +157,18 @@ def install_tool(tools, name, comfy_package='nvidia_cu126', progress=None, *, lo
     if local_archive is None and cache.is_dir():
         existing = min(size, sum(path.stat().st_size for path in cache.iterdir()
                                  if path.is_file() and path.suffix in ('.zip', '.7z', '.part', '.stream')))
-    if shutil.disk_usage(storage).free < size * (5 if name == 'comfy' else 3) - existing:
-        raise ValueError('工具目录所在磁盘空间不足，请释放空间后重试。')
+    required = size * (5 if name == 'comfy' else 3) - existing
+    free = shutil.disk_usage(storage).free
+    missing = [entry for entry in REQUIRED_FILES[name] if not (destination / entry).is_file()]
+    residual = destination.exists() or destination.is_symlink()
+    diagnostic('tool_preflight', tool=name, phase='checking', status='partial' if residual else 'checking',
+               error_code='tool_runtime_incomplete' if residual else None, missing_files=missing,
+               variant=comfy_package if name == 'comfy' else None,
+               version={'comfy': COMFY_VERSION, 'ollama': OLLAMA_VERSION, 'blender': BLENDER_VERSION}[name],
+               free_bytes=free, required_bytes=required, total=size, resumed_bytes=existing,
+               source='import' if local_archive is not None else 'download')
+    if free < required:
+        raise ToolInstallError('工具目录所在磁盘空间不足，请释放空间后重试。', 'tool_disk_space')
     report = progress or (lambda *_: None)
     if local_archive is None:
         archive = download_archive(open_release, url, cache / filename, size, checksum, report)
@@ -157,7 +188,7 @@ def install_tool(tools, name, comfy_package='nvidia_cu126', progress=None, *, lo
                     output.write(block)
                     report('verifying', copied, size)
             if copied != size or digest.hexdigest() != checksum:
-                raise ValueError('导入的工具包 SHA-256 校验失败，请重新获取官方原包。')
+                raise ToolInstallError('导入的工具包 SHA-256 校验失败，请重新获取官方原包。', 'tool_archive_checksum')
         report('unpacking', size, size)
         extracted = staging / 'files'
         extracted.mkdir()
@@ -166,8 +197,29 @@ def install_tool(tools, name, comfy_package='nvidia_cu126', progress=None, *, lo
         if not ready(source, name):
             source = next((path for path in extracted.iterdir() if path.is_dir() and ready(path, name)), None)
             if source is None:
-                raise ValueError('工具包缺少启动文件。')
-        source.rename(destination)
+                raise ToolInstallError('工具包缺少启动文件。', 'tool_archive_incomplete')
+        promote_runtime(source, destination, report)
         if local_archive is None:
             archive.unlink(missing_ok=True)
     return destination
+
+
+def promote_runtime(source, destination, report):
+    backup = None
+    if destination.exists() or destination.is_symlink():
+        candidate = destination.with_name(f'{destination.name}.incomplete-{uuid4().hex[:12]}')
+        report('recovering', 0, 0)
+        try:
+            destination.rename(candidate)
+        except OSError:
+            raise ToolInstallError('无法备份不完整的工具目录。请关闭占用该目录的程序后重试。', 'tool_backup_failed') from None
+        backup = candidate
+    try:
+        source.rename(destination)
+    except OSError:
+        if backup is not None and not destination.exists() and not destination.is_symlink():
+            try:
+                backup.rename(destination)
+            except OSError:
+                raise ToolInstallError('未能切换工具，旧文件仍保留在工具备份目录。', 'tool_restore_failed') from None
+        raise ToolInstallError('未能切换到完整工具目录，请重试。', 'tool_activate_failed') from None

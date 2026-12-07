@@ -30,6 +30,7 @@ from .jobs import (LOCAL_CUSTOM, LOCAL_STANDARD, LOCAL_TRIPOSR, LOCAL_TURBO, SUP
 from .model_catalog import HUNYUAN_SURFACE_NODE, LOCAL_CAPABILITIES, LOCAL_TRIPOSG, needs_comfy
 from .model_files import MODEL_FILES, TRIPOSG_CODE, TRIPOSG_REVISION, U2NET_WEIGHT
 from .progress import STAGES, event, preview_model_path, preview_path
+from .support_diagnostics import diagnostic, error_fields, tool_evidence
 from .recipes import (
     REPAIR_POLICY, execution_error, is_cloud_delivery, is_precision, is_print_delivery,
     repair_input_stage, stage_spec, uses_regional_repair,
@@ -307,10 +308,19 @@ def fetch(url, payload=None, headers=None, local=False, timeout=30, limit=10 * 1
             content = response.read(limit + 1)
             declared_size = response.headers.get('Content-Length', '')
     except HTTPError as error:
+        if not local:
+            diagnostic('cloud_request', status='failed', http_status=error.code,
+                       method='query' if payload is None else 'submit', error_code='endpoint_http_error')
         raise EndpointHTTPError(error.code, retry_after_seconds(error.headers.get('Retry-After')) if error.headers else None) from None
     except HTTPException:
+        if not local:
+            diagnostic('cloud_request', status='failed', error_code='transfer_interrupted',
+                       method='query' if payload is None else 'submit')
         raise WorkflowError('接口响应中断，请恢复任务后重试。', 'transfer_interrupted') from None
     except (URLError, TimeoutError, OSError):
+        if not local:
+            diagnostic('cloud_request', status='failed', error_code='endpoint_unreachable',
+                       method='query' if payload is None else 'submit')
         raise WorkflowError('接口连接失败或超时。', 'endpoint_unreachable') from None
     if len(content) > limit:
         raise WorkflowError('接口返回超过文件大小上限。', 'transfer_limit')
@@ -603,7 +613,20 @@ def local_geometry(settings, job, directory, details, persist, *, destination=No
                 return
             details['comfy_prompt_id'] = None
             persist()
-            raise WorkflowError('ComfyUI 任务结束，未得到 GLB。请查看其执行日志。', 'geometry_no_output')
+            status = record.get('status')
+            messages = status.get('messages', ()) if isinstance(status, dict) else ()
+            clues = set()
+            for entry in messages if isinstance(messages, (list, tuple)) else ():
+                if isinstance(entry, (list, tuple)) and len(entry) == 2 and isinstance(entry[1], dict):
+                    clues.update(tool_evidence(entry[1].get('exception_message')))
+            if 'gpu_out_of_memory' in clues:
+                raise WorkflowError('ComfyUI 显存不足。请释放显存后恢复任务。', 'geometry_gpu_oom',
+                                    {'diagnostic_evidence': sorted(clues)})
+            if 'comfy_nodes_missing' in clues:
+                raise WorkflowError('ComfyUI 缺少所需节点。请重新检测本地工具。', 'comfy_nodes_missing',
+                                    {'diagnostic_evidence': sorted(clues)})
+            raise WorkflowError('ComfyUI 任务结束，未得到 GLB。请查看其执行日志。', 'geometry_no_output',
+                                {'diagnostic_evidence': sorted(clues)})
         if attempt == 3:
             queues = json_api(settings.comfy + '/queue', local=True)
             entries = queues.get('queue_running', []) + queues.get('queue_pending', [])
@@ -1327,11 +1350,19 @@ def run_tool(command, directory, timeout, source):
         subprocess.run(command, cwd=str(directory), check=True, capture_output=True, timeout=timeout,
                        env=env, stdin=subprocess.DEVNULL,
                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    except OSError:
+    except OSError as error:
+        diagnostic('job_stage', tool=Path(command[0]).stem.lower(), status='failed',
+                   **{**error_fields(error), 'error_code': 'tool_not_executable'})
         raise WorkflowError('建模软件无法启动，请检查可执行文件与运行环境。', 'tool_not_executable') from None
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
+        diagnostic('job_stage', tool=Path(command[0]).stem.lower(), status='failed', timeout_ms=timeout * 1000,
+                   **{**error_fields(error), 'error_code': 'tool_timeout'},
+                   evidence=tool_evidence(error.stderr) + tool_evidence(error.stdout))
         raise WorkflowError('本地建模步骤超时。', 'tool_timeout') from None
-    except subprocess.SubprocessError:
+    except subprocess.SubprocessError as error:
+        diagnostic('job_stage', tool=Path(command[0]).stem.lower(), status='failed',
+                   **{**error_fields(error), 'error_code': 'export_failed'},
+                   evidence=tool_evidence(getattr(error, 'stderr', None)) + tool_evidence(getattr(error, 'stdout', None)))
         raise WorkflowError('建模软件未能完成导出，请确认软件版本和输入文件。', 'export_failed') from None
 
 
@@ -1664,6 +1695,7 @@ def run_job(settings, store, job, *, lane=None):
     precision = is_precision(task)
     error = execution_error(task)
     if error:
+        diagnostic('job_stage', stage=stage, status='blocked', error_code='workflow_incompatible')
         store.update(job_id, 'blocked', stage, details, error)
         return
     if task['mode'] not in SUPPORTED_MODES:
@@ -1682,6 +1714,7 @@ def run_job(settings, store, job, *, lane=None):
         nonlocal stage
         stage = next_stage
         persist()
+        diagnostic('job_stage', stage=stage, status='started', continued=bool(results and stage in results))
         if asset and stage not in results:
             event(directory, stage, '开始' + stage_names[stage] + '。', 0)
 
@@ -1693,6 +1726,8 @@ def run_job(settings, store, job, *, lane=None):
             details.pop('repair_feedback', None)
         persist()
         if first:
+            diagnostic('job_stage', stage=stage, status='completed', completed_count=len(results),
+                       artifacts=[result.get('artifact')] if isinstance(result, dict) else [])
             event(directory, stage, stage_names[stage] + '完成。', 1)
 
     def execute():
@@ -1812,13 +1847,22 @@ def run_job(settings, store, job, *, lane=None):
             return
         except WorkflowError as failure:
             error = failure
-        except Exception:
+        except Exception as failure:
             status = 'failed'
+            diagnostic('job_stage', stage=stage, status='failed', **error_fields(failure))
             error = WorkflowError('此阶段未能完成。请检查配置和输入文件后重试。', 'workflow_error')
+        attempt = details.get(provider + '_attempt', {}) if provider else {}
+        paid = bool(details.get('paid_confirmation_required'))
+        diagnostic('job_stage', stage=stage, status='failed', completed_count=len(results or ()),
+                   cloud_state=details.get('cloud_run', {}).get('phase'), remote_known=bool(attempt.get('job_id')),
+                   paid_confirmation_required=paid, request_id=attempt.get('request_id'),
+                   evidence=error.metrics.get('diagnostic_evidence', ()), **error_fields(error))
         if execution and lane == 'cloud':
             attempt = details.get(provider + '_attempt', {})
             if details.get('paid_confirmation_required') and not attempt.get('job_id'):
                 execution.mark('submission_unknown')
+                diagnostic('cloud_stage', phase='submission_unknown', status='blocked',
+                           error_code='cloud_submission_unknown', paid_confirmation_required=True)
             transient = (error.code in ('endpoint_unreachable', 'transfer_interrupted') or
                          isinstance(error, EndpointHTTPError) and (error.status in (408, 429) or error.status >= 500))
             if attempt.get('job_id') and transient and not details.get('paid_confirmation_required'):
@@ -1832,6 +1876,7 @@ def run_job(settings, store, job, *, lane=None):
         if asset and stage in stage_names:
             event(directory, stage, str(error), level='error')
             if plan_recovery(job, directory, stage, error, persist):
+                diagnostic('job_stage', stage=stage, status='retrying', continued=True)
                 continue
         details['failure_code'] = error.code
         store.update(job_id, status, stage, details, str(error))

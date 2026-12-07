@@ -6,7 +6,7 @@ import socket
 import sqlite3
 import subprocess
 import webbrowser
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from copy import copy
 from http.client import HTTPException
 from pathlib import Path
@@ -17,7 +17,8 @@ from urllib.parse import parse_qs, urlsplit
 from .activity_log import ActivityLog
 from .api_errors import ApiError
 from .artifacts import MANIFEST, available_artifacts, delivery_checks, file_size, write_json
-from .cloud_run import cloud_figurine
+from .cloud_run import cloud_figurine, cloud_provider
+from .cloud_models import CLOUD_MODELS
 from .cloud_settings import CloudSettings
 from .diagnostics import TOOL_GUIDES, diagnose, tool_candidates, tool_check
 from .exports import ExportLocation, save_files
@@ -29,9 +30,11 @@ from .migration import Migration
 from .model_files import MODEL_FILES
 from .progress import event
 from .repair import REPAIR_FILES, REPAIR_PROJECT, RepairWorkspace
+from .support_diagnostics import active_diagnostics, diagnostic, environment_fields, error_fields, file_evidence
 from .queue_runner import process_jobs, worker_lock
 from .recipes import INCOMPATIBLE, compatible
-from .tool_install import COMFY_PACKAGES, identify_archive, install_tool, release as tool_release, supported as can_install_tools
+from .tool_install import (COMFY_PACKAGES, ToolInstallError, identify_archive, install_tool, release as tool_release,
+                           supported as can_install_tools)
 from .workbench import CLOUD_SETTINGS_PATH, JOB_PATH, LOCAL_MODEL_ACTION, Workbench, can_bundle, job_asset
 from .workflow import Settings, WorkflowError, json_api
 
@@ -69,6 +72,7 @@ class DesktopProduction:
         self.tools_warning = ''
         self.cloud = CloudSettings(self.store.root, self.tool_settings(self.load_tools()))
         self.workbench = Workbench(self.store, self.cloud.base, self.cloud)
+        self.workbench.local_models.activity = self.activity
         self.services = ExitStack()
         self.launches = {}
         self.lock = Lock()
@@ -211,24 +215,36 @@ class DesktopProduction:
                     self.cloud.base, self.store.root, planning=name == 'ollama', geometry=name == 'comfy'))
                 if processes:
                     self.launches[name] = (processes[0], monotonic())
-            launches = [(urlsplit(getattr(self.cloud.base, name)).port, *self.launches[name])
+            launches = [(name, urlsplit(getattr(self.cloud.base, name)).port, *self.launches[name])
                         for name in needed if name in self.launches]
+        outcomes = {}
         if wait:
-            for port, process, started in launches:
+            for name, port, process, started in launches:
+                reached_port = False
                 while not self.stop.is_set() and process.poll() is None and monotonic() - started < wait_limit:
                     if should_stop and should_stop():
                         return
                     try:
                         with socket.create_connection(('127.0.0.1', port), timeout=.35):
+                            reached_port = True
                             break
                     except OSError:
                         self.stop.wait(.4)
+                if not self.stop.is_set():
+                    outcomes[name] = reached_port
+                    exit_code = process.poll()
+                    diagnostic('tool_service', tool=name, phase='startup', port=port, port_open=reached_port,
+                               elapsed_ms=round((monotonic() - started) * 1000),
+                               status='ok' if reached_port else 'failed',
+                               error_code=None if reached_port else ('service_exit' if exit_code is not None else 'service_start_timeout'),
+                               exit_code=exit_code, evidence=file_evidence(self.store.root / ('comfyui.log' if name == 'comfy' else 'ollama.log')))
+        return outcomes
 
     def describe_diagnostics(self, result, local_model=None):
         settings = self.cloud.base
         result['environment'] = {
             'workspace': str(self.workspace), 'tools': str(settings.tools),
-            'ollama': settings.ollama, 'comfy': settings.comfy, 'warning': self.tools_warning,
+            'ollama': settings.ollama, 'comfy': settings.comfy, 'blender': settings.blender, 'warning': self.tools_warning,
         }
         if self.tools_warning:
             ready = any((settings.tools / path).is_file() for path in KNOWN_TOOLS)
@@ -258,8 +274,13 @@ class DesktopProduction:
                 files = managed_service_files(settings, name)
                 missing = next((file for file in files if not file.is_file()), None)
                 if missing:
-                    check.update(status='missing_config', message='工具目录中缺少 {}。请选择正确目录或查看安装说明。'.format(
-                        missing.relative_to(settings.tools)))
+                    missing_files = [
+                        'python_embeded/python.exe' if file.name.lower() == 'python.exe'
+                        else 'ComfyUI/main.py' if file.name.lower() == 'main.py' else file.name
+                        for file in files if not file.is_file()
+                    ]
+                    check.update(status='missing_config', error_code='tool_missing', missing_files=missing_files,
+                                 message='工具目录中缺少 {}。请选择正确目录或查看安装说明。'.format(missing_files[0]))
                     if can_install_tools():
                         check.update(repair_action='install_' + name, repair_label='下载并配置')
                 elif files:
@@ -268,10 +289,55 @@ class DesktopProduction:
                         check.update(status='starting', message='服务正在启动。请稍后重新检测，启动失败时可查看 production 中的服务日志。')
                     else:
                         check['repair_action'] = name
+            if name in ('ollama', 'comfy') and state == 'invalid_response':
+                check['error_code'] = 'service_invalid_response'
         if result['mode'] == 'local' and result['kind'] == 'figurine':
             identifier = local_model or settings.default_local_model
             self.describe_weights(result['checks'], settings, identifier)
+        self.record_checks(result)
         return result
+
+    def record_checks(self, result):
+        settings = self.cloud.base
+        for item in result['checks']:
+            name, state = item['id'], item['status']
+            component = name if name in ('blender', 'freecad', 'ollama', 'comfy') else 'environment'
+            if name in ('ollama_model', 'comfy_model'):
+                component = 'weights'
+            active = self.activity.active_case(component)
+            failed = state not in ('ready', 'configured', 'starting')
+            if not failed and not active:
+                continue
+            case_id = active or self.open_diagnosis(component)
+            details = {key: item.get(key) for key in ('error_code', 'error_type', 'missing_files', 'http_status',
+                                                      'winerror', 'errno', 'exit_code', 'version', 'total')}
+            if failed:
+                details['downloaded'] = item.get('downloaded')
+            if failed:
+                item['diagnostic_id'] = case_id
+                details['error_code'] = details['error_code'] or (
+                    'weights_missing' if component == 'weights' else 'environment_invalid')
+            resolved = getattr(settings, component, None)
+            if component in ('blender', 'freecad') and resolved:
+                path = Path(resolved)
+                parts = tuple(part.lower() for part in path.parts)
+                details['source'] = 'steam' if 'steamapps' in parts else (
+                    'managed' if '.fablespool-runtime' in parts else 'portable' if path.is_relative_to(settings.tools) else 'configured')
+            if component in ('ollama', 'comfy'):
+                details.update(port=urlsplit(getattr(settings, component)).port or 80,
+                               port_open=state in ('ready', 'invalid_response'))
+            self.activity.observe_check(name, {**details, 'component': component, 'case_id': case_id,
+                                               'status': 'failed' if failed else state, 'phase': state,
+                                               'check': name, 'mode': result['mode'], 'kind': result['kind']})
+
+    def open_diagnosis(self, component):
+        case_id = self.activity.active_case(component)
+        if case_id:
+            return case_id
+        case_id = self.activity.case_for(component)
+        self.activity.record_diagnostic('environment_snapshot', component=component, case_id=case_id,
+                                        **environment_fields(self.cloud.base.tools, include_hardware=True))
+        return case_id
 
     def describe_weights(self, checks, settings, identifier):
         if identifier not in MODEL_FILES or not managed_service_files(settings, 'comfy'):
@@ -329,7 +395,29 @@ class DesktopProduction:
             self.cloud.base = updated
 
     def select_blender(self, source):
-        path = Path(source).resolve(strict=True)
+        if active_diagnostics():
+            return self.configure_blender_path(source)
+        case_id = self.open_diagnosis('blender')
+        with self.activity.scoped(case_id, 'blender', tool='blender'):
+            try:
+                result = self.configure_blender_path(source)
+            except ValueError as error:
+                diagnostic('diagnostic_check', phase='checking', status='failed',
+                           **{**error_fields(error), 'error_code': 'tool_not_executable'})
+                raise ApiError(str(error), 'blender_path_invalid', details={'diagnostic_id': case_id}) from None
+            diagnostic('tool_setup', phase='completed', status='completed', source='manual')
+            self.activity.resolve_case('blender', case_id)
+            return result
+
+    def configure_blender_path(self, source):
+        try:
+            path = Path(source).resolve(strict=True)
+        except OSError:
+            raise ValueError('所选 Blender 路径不存在或无法访问。') from None
+        if path.is_dir():
+            path = path / 'blender.exe'
+            if not path.is_file():
+                raise ValueError('所选文件夹中没有 blender.exe。请选择 Blender 的安装文件夹。')
         if path.name.lower() != 'blender.exe' or not path.is_file():
             raise ValueError('请选择安装目录内的 blender.exe。')
         with self.lock:
@@ -368,7 +456,15 @@ class DesktopProduction:
             source = Path(source).resolve(strict=True)
             if not source.is_file():
                 raise ValueError('请选择官方工具包文件。')
-            name, variant = identify_archive(source)
+            try:
+                name, variant = identify_archive(source)
+            except (OSError, ValueError) as error:
+                component = 'comfy' if source.suffix.lower() == '.7z' else 'ollama'
+                case_id = self.open_diagnosis(component)
+                self.activity.record_diagnostic('tool_setup', case_id=case_id, component=component,
+                                                source='import', phase='checking', status='failed', **error_fields(error))
+                raise ApiError(str(error) if isinstance(error, ValueError) else '无法读取所选工具包。',
+                               'tool_archive_unsupported', details={'diagnostic_id': case_id}) from None
             self.download_tool(name, ('local', 'figurine', None, None), variant, local_archive=source)
             return {'tool': name}
         finally:
@@ -379,31 +475,45 @@ class DesktopProduction:
             if not self.install_tools_lock.acquire(blocking=False):
                 raise ValueError('已有工具正在安装，请等待安装完成。')
             tools = self.cloud.base.tools
-        def progress(phase, downloaded, total):
-            if not self.tool_install_progress or self.tool_install_progress['phase'] != phase:
-                self.activity.record('tool_setup', tool=name, phase=phase, downloaded=downloaded, total=total,
-                                     source='import' if local_archive is not None else 'download')
-            self.tool_install_progress = {'tool': name, 'phase': phase, 'downloaded': downloaded, 'total': total}
-
         try:
-            progress('checking', 0, 0)
-            path = install_tool(tools, name, comfy_package, progress=progress, local_archive=local_archive)
-            progress('configuring', 0, 0)
-            if name == 'blender':
-                self.select_blender(path / 'blender.exe')
-            else:
-                self.start_services(*target[:3], local_model=target[3], only=name, wait=True, wait_limit=25)
-            pending = self.pending_tool_downloads()
-            if name in pending:
-                pending.pop(name)
-                self.save_tool_downloads(pending)
-            progress('completed', 0, 0)
-        except (OSError, ValueError, HTTPException, WorkflowError) as error:
-            message = str(error) if isinstance(error, ValueError) else '工具配置未完成。重新配置可继续已下载的部分，或导入官方包。'
-            self.activity.record('tool_setup', tool=name, phase='failed', error_type=type(error).__name__,
-                                 downloaded=self.tool_install_progress['downloaded'], total=self.tool_install_progress['total'])
-            self.tool_install_progress = {**self.tool_install_progress, 'phase': 'failed', 'error': message}
-            raise
+            case_id = self.open_diagnosis(name)
+            source = 'import' if local_archive is not None else 'download'
+
+            def progress(phase, downloaded, total):
+                previous = self.tool_install_progress or {}
+                if previous.get('phase') != phase or previous.get('diagnostic_id') != case_id:
+                    diagnostic('tool_setup', tool=name, phase=phase, downloaded=downloaded, total=total, source=source)
+                self.tool_install_progress = {'tool': name, 'phase': phase, 'downloaded': downloaded, 'total': total,
+                                              'diagnostic_id': case_id}
+
+            with self.activity.scoped(case_id, name, tool=name, source=source):
+                try:
+                    progress('checking', 0, 0)
+                    path = install_tool(tools, name, comfy_package, progress=progress, local_archive=local_archive)
+                    progress('configuring', 0, 0)
+                    ready_service = {}
+                    if name == 'blender':
+                        self.select_blender(path / 'blender.exe')
+                    else:
+                        ready_service = self.start_services(*target[:3], local_model=target[3], only=name, wait=True, wait_limit=25)
+                    pending = self.pending_tool_downloads()
+                    if name in pending:
+                        pending.pop(name)
+                        self.save_tool_downloads(pending)
+                    if ready_service and ready_service.get(name) is False:
+                        raise ToolInstallError('工具已安装，服务启动失败。请查看本次诊断再重新检测。', 'service_start_failed')
+                    progress('completed', 0, 0)
+                    self.activity.resolve_case(name, case_id)
+                except (OSError, ValueError, HTTPException, WorkflowError) as error:
+                    message = str(error) if isinstance(error, ValueError) else '工具配置未完成。重新配置可继续已下载的部分，或导入官方包。'
+                    last = self.tool_install_progress
+                    evidence = error_fields(error)
+                    evidence['error_code'] = evidence['error_code'] or (
+                        'transfer_interrupted' if last['phase'] == 'downloading' else 'tool_config_failed')
+                    diagnostic('tool_setup', phase='failed', status='failed', previous_phase=last['phase'],
+                               downloaded=last['downloaded'], total=last['total'], **evidence)
+                    self.tool_install_progress = {**last, 'phase': 'failed', 'error': message}
+                    raise ApiError(message, evidence['error_code'], details={'diagnostic_id': case_id}) from None
         finally:
             self.install_tools_lock.release()
 
@@ -436,7 +546,9 @@ class DesktopProduction:
                     elif action in ('freecad', 'blender'):
                         self.repair_tool(action, candidates.get(action))
                     elif action in ('ollama', 'comfy'):
-                        self.start_services(*target[:3], local_model=target[3], only=action, wait=True, wait_limit=25)
+                        case_id = self.open_diagnosis(action)
+                        with self.activity.scoped(case_id, action):
+                            self.start_services(*target[:3], local_model=target[3], only=action, wait=True, wait_limit=25)
                     elif action == 'ollama_model':
                         settings = self.cloud.base
                         json_api(settings.ollama + '/api/pull', {'model': settings.ollama_model, 'stream': False},
@@ -457,7 +569,24 @@ class DesktopProduction:
     def make_worker(self, lane):
         local_controls = {'execute_local': run_local_process, 'finish_pause': self.finish_pause} if lane == 'local' else {}
         return Thread(target=process_jobs, args=(self.store, self.cloud.base, self.stop, self.cloud),
-                      kwargs={'lane': lane, 'prepare': self.prepare_job, 'lock': self.lock, **local_controls}, daemon=True)
+                      kwargs={'lane': lane, 'prepare': self.prepare_job, 'lock': self.lock,
+                              'trace': self.trace_job, **local_controls}, daemon=True)
+
+    @contextmanager
+    def trace_job(self, job, lane):
+        request = job['request']
+        provider = cloud_provider(request, job['models'])
+        component = 'cloud' if request['mode'] == 'cloud_api' else 'generation'
+        model = job['models'].get(provider + '_model') if provider else job['models'].get('local_model')
+        model = model if (model in CLOUD_MODELS if provider else model in LOCAL_CAPABILITIES) else None
+        with self.activity.scoped(job['id'], component, job_id=job['id'], mode=request['mode'], kind=request['kind'],
+                                  provider=provider, model=model, workflow=str(request.get('workflow_version') or '')):
+            phase = job.get('details', {}).get('cloud_run', {}).get('phase')
+            if lane == 'local' or phase not in ('remote_queue', 'remote_generate'):
+                diagnostic('job_attempt', stage=job.get('stage'), status='started', continued=bool(job.get('stage')),
+                           completed_count=len(job.get('details', {}).get('stage_results', {})))
+                diagnostic('environment_snapshot', **environment_fields(self.cloud.base.tools, include_hardware=True))
+            yield
 
     def prepare_job(self, job, lane):
         request = job['request']
@@ -496,6 +625,8 @@ class DesktopProduction:
             self.stop.wait(2)
             return
         self.store.finish_pause(job)
+        self.activity.record_diagnostic('job_result', case_id=job['id'], job_id=job['id'], component='generation',
+                                        stage=job['stage'], status='paused')
         event(self.store.directory(job['id']), job['stage'], '已暂停任务。恢复时将继续未完成的阶段。')
 
     def workers_online(self):
@@ -569,7 +700,19 @@ class DesktopProduction:
                 return {'value': self.repair.progress(identifier), 'assets': {}}
             if action and action != 'progress' and body is not None:
                 if action in ('analyze', 'apply'):
-                    value = self.repair.run(identifier, body, action == 'apply', self.cloud.base.blender)
+                    with self.activity.scoped(identifier, 'repair'):
+                        diagnostic('repair_run', stage=action, status='started')
+                        diagnostic('environment_snapshot', **environment_fields(self.cloud.base.tools, include_hardware=True))
+                        try:
+                            value = self.repair.run(identifier, body, action == 'apply', self.cloud.base.blender)
+                        except (OSError, ValueError, WorkflowError) as error:
+                            evidence = error_fields(error)
+                            evidence['error_code'] = evidence['error_code'] or (
+                                'tool_missing' if not self.cloud.base.blender else 'repair_failed')
+                            diagnostic('repair_run', stage=action, status='failed', **evidence)
+                            raise ApiError(str(error) if isinstance(error, ValueError) else '打印修复未完成。',
+                                           evidence['error_code'], details={'diagnostic_id': identifier}) from None
+                        diagnostic('repair_run', stage=action, status='completed')
                 else:
                     value = self.repair.change(identifier, action, body)
                 return {'value': value, 'assets': {}}
@@ -602,6 +745,9 @@ class DesktopProduction:
         if legacy_jobs:
             value = [self.workbench.view(job) for job in self.store.list(limit=None)]
         else:
+            if match and match[2] == 'retry' and body is not None:
+                self.activity.record_diagnostic('job_attempt', case_id=match[1], job_id=match[1], component='generation',
+                                                phase='retry', status='requested')
             value, _ = self.workbench.request(path, body)
         if isinstance(value, dict) and target.path == '/api/jobs' and body is None and 'items' in value:
             value['worker_online'] = self.workers_online()

@@ -15,7 +15,7 @@ from fablespool.desktop_production import DesktopProduction
 from fablespool.local_services import managed_service_files
 from fablespool.local_task import cancel_comfy, task_process_tree
 from fablespool.tool_download import download_archive
-from fablespool.tool_install import COMFY_PACKAGES, OLLAMA_PACKAGE, RUNTIME_DIR, install_tool
+from fablespool.tool_install import COMFY_PACKAGES, OLLAMA_PACKAGE, RUNTIME_DIR, install_tool, promote_runtime
 from fablespool.workflow import Settings
 from test_asset_pipeline import asset_form
 
@@ -37,6 +37,9 @@ class LocalSetupAndPauseTest(unittest.TestCase):
         original_weights = self.root / 'ComfyUI_windows_portable/ComfyUI/models/checkpoints/test.safetensors'
         original_weights.parent.mkdir(parents=True)
         original_weights.write_bytes(b'keep the existing weight')
+        residual_python = self.root / RUNTIME_DIR / 'comfy/python_embeded/python.exe'
+        residual_python.parent.mkdir(parents=True)
+        residual_python.write_bytes(b'incomplete installation')
         archive = io.BytesIO()
         with ZipFile(archive, 'w') as zip_file:
             zip_file.writestr('ComfyUI_windows_portable/python_embeded/python.exe', b'python')
@@ -50,7 +53,29 @@ class LocalSetupAndPauseTest(unittest.TestCase):
         self.assertEqual(installed, self.root / RUNTIME_DIR / 'comfy')
         self.assertEqual(managed_service_files(Settings({}, tools=self.root), 'comfy')[0],
                          installed / 'python_embeded/python.exe')
+        self.assertEqual((installed / 'ComfyUI/main.py').read_bytes(), b'comfy')
+        backup, = (self.root / RUNTIME_DIR).glob('comfy.incomplete-*')
+        self.assertEqual((backup / 'python_embeded/python.exe').read_bytes(), b'incomplete installation')
         self.assertEqual(original_weights.read_bytes(), b'keep the existing weight')
+
+    def test_failed_activation_restores_the_previous_runtime(self):
+        destination = self.root / 'comfy'
+        destination.mkdir()
+        (destination / 'keep').touch()
+        staged = self.root / 'staged'
+        staged.mkdir()
+        rename = Path.rename
+
+        def fail_when_activating(path, target):
+            if path == staged:
+                raise PermissionError('locked')
+            return rename(path, target)
+
+        with patch.object(Path, 'rename', fail_when_activating), self.assertRaisesRegex(ValueError, '未能切换'):
+            promote_runtime(staged, destination, Mock())
+        self.assertTrue((destination / 'keep').is_file())
+        self.assertTrue(staged.is_dir())
+        self.assertEqual(list(self.root.glob('comfy.incomplete-*')), [])
 
     def test_wrong_digest_does_not_promote_a_runtime(self):
         release = ('https://github.com/test/test.zip', 4, '0' * 64)

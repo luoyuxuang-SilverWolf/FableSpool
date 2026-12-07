@@ -8,10 +8,12 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic, sleep
 from urllib.parse import quote, urlsplit
 
 from .jobs import JobStore
+from .support_diagnostics import diagnostic, diagnostic_scope, safe_fields, tool_evidence
 from .workflow import Settings, TaskPause, WorkflowError, fetch, json_api, run_job
 
 
@@ -79,23 +81,53 @@ def run_local_process(settings, store, job, stop):
         command += ['--job-blender', settings.blender]
     if settings.freecad:
         command += ['--job-freecad', settings.freecad]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, start_new_session=os.name != 'nt',
-                          creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as process:
-        try:
-            with task_process_tree(process):
-                process.stdin.write(b'1')
-                process.stdin.close()
-                while process.poll() is None:
-                    if stop.is_set() or store.get(job['id'])['status'] == 'pausing':
-                        break
-                    stop.wait(.2)
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
+    with TemporaryDirectory(prefix='job-diagnostics-', dir=store.root) as scratch, TemporaryFile(dir=scratch) as stderr:
+        journal = Path(scratch) / 'stages.jsonl'
+        command += ['--job-diagnostics', str(journal)]
+        offset = 0
+        with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                              stderr=stderr, start_new_session=os.name != 'nt',
+                              creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as process:
+            try:
+                with task_process_tree(process):
+                    process.stdin.write(b'1')
+                    process.stdin.close()
+                    while process.poll() is None:
+                        offset = replay_child_log(journal, offset)
+                        if stop.is_set() or store.get(job['id'])['status'] == 'pausing':
+                            break
+                        stop.wait(.2)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+                replay_child_log(journal, offset)
+        if not stop.is_set() and store.get(job['id'])['status'] == 'running':
+            size = stderr.seek(0, 2)
+            stderr.seek(max(0, size - 16384))
+            diagnostic('job_result', status='failed', phase='worker_exit', error_code='worker_exit',
+                       exit_code=process.returncode, evidence=tool_evidence(stderr.read(16384)))
     if not stop.is_set() and store.get(job['id'])['status'] == 'running':
         raise RuntimeError('本地生成进程未完成任务。')
+
+
+def replay_child_log(path, offset):
+    try:
+        with path.open('rb') as source:
+            source.seek(offset)
+            for line in source:
+                if not line.endswith(b'\n'):
+                    break
+                offset += len(line)
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and isinstance(entry.get('event'), str):
+                    diagnostic(entry['event'], **safe_fields(entry))
+    except OSError:
+        pass
+    return offset
 
 
 def run_local_child(args):
@@ -109,10 +141,19 @@ def run_local_child(args):
     settings = Settings(tools=args.job_tools, default_comfy_port=18188)
     settings.blender = args.job_blender
     settings.freecad = args.job_freecad
-    try:
-        run_job(settings, store, job, lane='local')
-    except TaskPause:
-        pass
+    def record_child(event, fields):
+        if args.job_diagnostics is not None:
+            try:
+                with args.job_diagnostics.open('a', encoding='utf-8', newline='\n') as output:
+                    output.write(json.dumps({'event': event, **fields}, ensure_ascii=False) + '\n')
+            except OSError:
+                pass
+
+    with diagnostic_scope(record_child):
+        try:
+            run_job(settings, store, job, lane='local')
+        except TaskPause:
+            pass
 
 
 def comfy_checkpoints(details):

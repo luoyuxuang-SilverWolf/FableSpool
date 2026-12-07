@@ -77,6 +77,10 @@ impl Engine {
         let mut process = command
             .env("TMP", workspace.join("temp"))
             .env("TEMP", workspace.join("temp"))
+            .env(
+                "FABLESPOOL_APP_VERSION",
+                app.package_info().version.to_string(),
+            )
             .arg("--workspace")
             .arg(workspace.join("imported"))
             .arg("--production-workspace")
@@ -425,16 +429,35 @@ async fn record_activity(app: AppHandle, events: Vec<Value>) -> Result<(), Value
 }
 
 #[tauri::command]
-async fn export_activity(app: AppHandle) -> Result<Option<Value>, Value> {
+async fn activity_preview(
+    app: AppHandle,
+    component: Option<String>,
+    errors_only: Option<bool>,
+    case_id: Option<String>,
+) -> Result<Value, Value> {
     run_blocking(move || {
-        let Some(destination) = pick_export_destination(&app, "FableSpool-activity.zip", true)?
-        else {
+        call(&app, "activity_preview", json!({
+            "component": component, "errors_only": errors_only.unwrap_or(false), "case_id": case_id
+        }))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn export_activity(app: AppHandle, case_id: Option<String>) -> Result<Option<Value>, Value> {
+    run_blocking(move || {
+        let filename = if case_id.is_some() {
+            "FableSpool-diagnostic.zip"
+        } else {
+            "FableSpool-activity.zip"
+        };
+        let Some(destination) = pick_export_destination(&app, filename, true)? else {
             return Ok(None);
         };
         start_operation(
             &app,
             "export_activity",
-            json!({ "destination": destination }),
+            json!({ "destination": destination, "case_id": case_id }),
         )
         .map(Some)
     })
@@ -442,18 +465,23 @@ async fn export_activity(app: AppHandle) -> Result<Option<Value>, Value> {
 }
 
 #[tauri::command]
-async fn choose_blender(app: AppHandle) -> Result<Option<Value>, Value> {
+async fn choose_blender(app: AppHandle, folder: Option<bool>) -> Result<Option<Value>, Value> {
     run_blocking(move || {
-        let Some(file) = app
-            .dialog()
-            .file()
-            .set_title("选择 Blender 可执行文件")
-            .add_filter("可执行文件", &["exe"])
-            .blocking_pick_file()
-        else {
+        let picker = app.dialog().file();
+        let selected = if folder.unwrap_or(false) {
+            picker
+                .set_title("选择 Blender 安装文件夹")
+                .blocking_pick_folder()
+        } else {
+            picker
+                .set_title("选择 Blender 可执行文件")
+                .add_filter("可执行文件", &["exe"])
+                .blocking_pick_file()
+        };
+        let Some(selected) = selected else {
             return Ok(None);
         };
-        let source = file
+        let source = selected
             .into_path()
             .map_err(|error| ipc_error("invalid_request", &error.to_string()))?;
         call(&app, "select_blender", json!({ "source": source })).map(Some)
@@ -799,6 +827,7 @@ fn main() {
             choose_tools,
             choose_tool_archive,
             record_activity,
+            activity_preview,
             export_activity,
             choose_blender,
             choose_repair_model,

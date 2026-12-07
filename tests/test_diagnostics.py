@@ -7,7 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from fablespool.diagnostics import diagnose, tool_check
+from fablespool.desktop_production import DesktopProduction
+from fablespool.diagnostics import diagnose, tool_candidates, tool_check
 from fablespool.workflow import HUNYUAN_CHECKPOINT, Settings, WorkflowError, fetch
 
 
@@ -75,6 +76,45 @@ class EnvironmentTest(unittest.TestCase):
     def test_blender_version_rejects_an_outdated_installation(self):
         with patch('fablespool.diagnostics.subprocess.run', return_value=SimpleNamespace(stdout=b'Blender 4.2.0\n')):
             self.assertEqual(tool_check('Blender', sys.executable, 'FABLE_BLENDER')['status'], 'invalid_config')
+
+    def test_blender_detection_includes_the_steam_installation_and_library_locations(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            registered = root / 'Other Steam Library/steamapps/common/Blender/blender.exe'
+            primary = root / 'My Steam/steamapps/common/Blender/blender.exe'
+            for executable in (registered, primary):
+                executable.parent.mkdir(parents=True)
+                executable.touch()
+
+            def registry(path, *_):
+                if path.endswith('Steam App 365670'):
+                    return [str(registered.parent)]
+                if path.endswith(r'Valve\Steam'):
+                    return [str(root / 'My Steam')]
+                return []
+
+            with patch('fablespool.diagnostics.windows_registry_paths', side_effect=registry):
+                self.assertTrue({registered, primary}.issubset(tool_candidates('blender', root / 'tools')))
+                self.assertEqual(tool_candidates('blender', root / 'tools', installed=False), [])
+
+    def test_blender_folder_selection_saves_only_a_validated_executable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            folder = root / 'Steam Library/Blender'
+            folder.mkdir(parents=True)
+            exe = folder / 'blender.exe'
+            app = DesktopProduction(root / 'workspace')
+            with self.assertRaisesRegex(ValueError, '没有 blender.exe'):
+                app.select_blender(str(folder))
+            exe.touch()
+            with patch('fablespool.diagnostics.subprocess.run', return_value=SimpleNamespace(stdout=b'Blender 4.2.0\n')):
+                with self.assertRaisesRegex(ValueError, '4.3'):
+                    app.select_blender(str(folder))
+            self.assertNotIn('blender', app.tool_paths())
+            with patch('fablespool.diagnostics.subprocess.run', return_value=SimpleNamespace(stdout=b'Blender 5.3.0\n')) as launch:
+                self.assertEqual(app.select_blender(str(folder)), {'path': str(exe)})
+            self.assertEqual(launch.call_args.args[0], [str(exe), '--version'])
+            self.assertEqual(DesktopProduction(root / 'workspace').cloud.base.blender, str(exe))
 
     def test_truncated_http_download_is_reported_as_interrupted(self):
         response = io.BytesIO(b'incomplete')

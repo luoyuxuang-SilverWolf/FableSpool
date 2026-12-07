@@ -16,6 +16,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { desktopCommands, mutateJob, normalizeError, workbenchRequest } from '@/api/tauri';
 import { queryKeys } from '@/api/queries';
 import { useLayoutStore } from '@/stores/layout';
+import { DiagnosticActions } from '@/components/ui/DiagnosticActions';
 import { usePreferencesStore } from '@/stores/preferences';
 import { Switch } from '@/components/ui/Switch';
 import { StatusBadge } from '@/components/ui/StatusBadge';
@@ -157,6 +158,7 @@ export function TaskInspectorPanel({ job, live, tab }: Props) {
           {failureReason && (
             <p className="text-[11.5px] text-[var(--ink-soft)] leading-relaxed break-words">{failureReason}</p>
           )}
+          {!job.migration?.held && <DiagnosticActions caseId={job.id} />}
           {job.actions && job.actions.length > 0 && (
             <div className="flex flex-wrap gap-1.5 pt-1">
               {job.actions.slice(0, 2).map((act) => {

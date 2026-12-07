@@ -37,7 +37,7 @@ try {
 }
 
 # 2. Keep worker scripts away from the frozen engine's Python DLLs and extensions.
-foreach ($file in @('__init__.py', 'api_errors.py', 'artifacts.py', 'cloud_models.py', 'cloud_run.py', 'jobs.py', 'progress.py', 'queue_runner.py', 'recipes.py', 'model_catalog.py', 'part_assets.py')) {
+foreach ($file in @('__init__.py', 'api_errors.py', 'artifacts.py', 'cloud_models.py', 'cloud_run.py', 'jobs.py', 'progress.py', 'queue_runner.py', 'recipes.py', 'model_catalog.py', 'part_assets.py', 'support_diagnostics.py')) {
     Copy-Item -LiteralPath (Join-Path $project "fablespool/$file") -Destination $workerFiles -Force
 }
 foreach ($file in @('asset.py', 'blender.py', 'dimension.FCMacro', 'triposr.py', 'triposg.py', 'quality.py', 'mesh_repair.py', 'print_repair.py', 'precision_checks.py', 'hunyuan.py')) {

@@ -1,4 +1,5 @@
 import type {
+  ActivityLogEntry,
   ExportLocationInfo,
   LegacyEngineStatus,
   LegacyImportedJob,
@@ -333,13 +334,17 @@ export const desktopCommands = {
     return invokeTauri('record_activity', { events });
   },
 
-  async exportActivity(): Promise<{ files: number } | null> {
-    const reply = await invokeTauri<OperationStartReply | null>('export_activity');
+  activityPreview(filters?: { component?: string; errorsOnly?: boolean; caseId?: string }): Promise<ActivityLogEntry[]> {
+    return invokeTauri('activity_preview', filters);
+  },
+
+  async exportActivity(caseId?: string): Promise<{ files: number } | null> {
+    const reply = await invokeTauri<OperationStartReply | null>('export_activity', { caseId });
     return reply?.operation_id ? await waitForEngineOperation(reply.operation_id) : null;
   },
 
-  async chooseBlender() {
-    return await invokeTauri<{ path: string } | null>('choose_blender');
+  async chooseBlender(folder = false) {
+    return await invokeTauri<{ path: string } | null>('choose_blender', { folder });
   },
 
   async openProvider(url: string): Promise<void> {

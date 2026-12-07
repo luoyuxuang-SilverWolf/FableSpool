@@ -1,14 +1,15 @@
 """Background production queue runner and single-instance workspace lock."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import os
 
 from .progress import event
+from .support_diagnostics import diagnostic, error_fields
 from .workflow import run_job
 
 
 def process_jobs(store, settings, stop, cloud=None, *, lane, prepare=None, lock=None,
-                 execute_local=None, finish_pause=None):
+                 execute_local=None, finish_pause=None, trace=None):
     while not stop.is_set():
         if finish_pause and (paused := store.next_pause()):
             finish_pause(paused)
@@ -24,22 +25,34 @@ def process_jobs(store, settings, stop, cloud=None, *, lane, prepare=None, lock=
         if job is None:
             stop.wait(0.35)
             continue
-        try:
-            if prepare:
-                prepare(job, lane)
-            if not stop.is_set() and store.get(job['id'])['status'] == 'running':
-                effective = cloud.effective() if cloud else settings
-                if execute_local and job['request']['mode'] == 'local':
-                    execute_local(effective, store, job, stop)
-                else:
-                    run_job(effective, store, job, lane=lane)
-        except Exception as exc:
-            job = store.get(job['id'])
-            if job['status'] in ('running', 'queued'):
-                stage = job.get('stage') or 'prepare'
-                message = f'后台执行异常：{exc}'
-                store.update(job['id'], 'failed', stage, {**job['details'], 'error': message}, message)
-                event(store.directory(job['id']), stage, message, level='error')
+        with trace(job, lane) if trace else nullcontext():
+            try:
+                if prepare:
+                    prepare(job, lane)
+                if not stop.is_set() and store.get(job['id'])['status'] == 'running':
+                    effective = cloud.effective() if cloud else settings
+                    if execute_local and job['request']['mode'] == 'local':
+                        execute_local(effective, store, job, stop)
+                    else:
+                        run_job(effective, store, job, lane=lane)
+            except Exception as exc:
+                job = store.get(job['id'])
+                if job['status'] in ('running', 'queued'):
+                    stage = job.get('stage') or 'prepare'
+                    message = f'后台执行异常：{exc}'
+                    diagnostic('job_result', status='failed', stage=stage, **error_fields(exc))
+                    store.update(job['id'], 'failed', stage, {**job['details'], 'error': message}, message)
+                    event(store.directory(job['id']), stage, message, level='error')
+            if trace:
+                try:
+                    final = store.get(job['id'])
+                except (KeyError, ValueError):
+                    continue
+                if final['status'] in ('completed', 'awaiting_slice', 'blocked', 'failed'):
+                    details = final.get('details', {})
+                    diagnostic('job_result', status=final['status'], stage=final.get('stage'),
+                               error_code=details.get('failure_code'), completed_count=len(details.get('stage_results', {})),
+                               paid_confirmation_required=bool(details.get('paid_confirmation_required')))
 
 
 @contextmanager

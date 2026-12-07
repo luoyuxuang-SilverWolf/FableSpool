@@ -21,6 +21,7 @@ from .jobs import LOCAL_TRIPOSR, LOCAL_TURBO
 from .model_catalog import LOCAL_CAPABILITIES, LOCAL_TRIPOSG, needs_comfy
 from .model_files import MAIN_SOURCES, MODEL_FILES, SOURCES
 from .model_readiness import environment_check, gpu_info, smoke_geometry
+from .support_diagnostics import environment_fields, error_fields
 from .workflow import TRIPOSG_FILES, TRIPOSR_FILES, GpuSample, WorkflowError
 
 
@@ -96,6 +97,10 @@ class Transfer:
         self.error = ''
         self.started = monotonic()
         self.received = 0
+        self.resumed = 0
+        self.retries = 0
+        self.error_code = None
+        self.diagnostic_id = None
 
     def check_pause(self):
         if self.stop.is_set():
@@ -105,6 +110,7 @@ class Transfer:
 class LocalModels:
     def __init__(self, store):
         self.store = store
+        self.activity = None
         self.lock = RLock()
         self.transfers = {}
         self.validation_path = store.root / 'local-model-validation.json'
@@ -213,6 +219,7 @@ class LocalModels:
                              'speed_bytes': int(transfer.received / max(1, monotonic() - transfer.started))
                              if transfer and state == 'downloading' else 0,
                              'error': transfer.error if transfer else '',
+                             'diagnostic_id': transfer.diagnostic_id if transfer else None,
                              'release_bytes': sum(size for _, size, _, _, nlink in records if nlink == 1),
                              'remove_files': [p.relative_to(directory).as_posix() for p, *_ in records],
                              'available_sources': [key for key in MAIN_SOURCES if any(key in asset.sources for asset in assets)],
@@ -381,8 +388,15 @@ class LocalModels:
             if shutil.disk_usage(directory).free < remaining:
                 raise ValueError('工具目录所在磁盘空间不足。')
         transfer = self.transfers[key] = Transfer()
+        if self.activity:
+            transfer.diagnostic_id = self.activity.case_for('weights', identifier)
+            self.activity.record_diagnostic('environment_snapshot', case_id=transfer.diagnostic_id, component='weights',
+                                            **environment_fields(directory))
+            self.activity.record_diagnostic('tool_transfer', case_id=transfer.diagnostic_id, component='weights',
+                                            model=identifier, source=source, phase='downloading', status='started',
+                                            total=sum(asset.size for asset in pending))
         Thread(target=self.download, args=(directory, pending, source, transfer), daemon=True,
-               kwargs={'repair': repair},
+               kwargs={'repair': repair, 'identifier': identifier},
                name='local-model-' + identifier).start()
 
     def remove(self, directory, assets, confirmation):
@@ -415,8 +429,9 @@ class LocalModels:
                         pending.rename(original)
                     raise ValueError('无法删除正在占用的模型文件，请重试。') from None
 
-    def download(self, directory, assets, source, transfer, *, repair=False):
+    def download(self, directory, assets, source, transfer, *, repair=False, identifier=None):
         outcome, error = 'ready', ''
+        failure = {}
         try:
             opener = build_opener(PublicDownloadRedirect())
             for asset in assets:
@@ -436,6 +451,7 @@ class LocalModels:
                             raise DownloadFailed('下载目标有同名文件，请检查工具目录。')
                     part = partial_path(path, asset)
                     checked_path(part, directory)
+                    transfer.resumed += file_size(part)
                     if repair and shutil.disk_usage(directory).free < max(0, asset.size - file_size(part)):
                         raise DownloadFailed('磁盘空间不足，无法下载替换权重。')
                     if existing:
@@ -457,11 +473,23 @@ class LocalModels:
             outcome = 'paused'
         except DownloadFailed as exc:
             outcome, error = 'failed', str(exc)
-        except (OSError, ValueError, HTTPException):
+            failure = error_fields(exc)
+        except (OSError, ValueError, HTTPException) as exc:
             outcome, error = 'failed', '无法完成下载。请检查网络、工具目录权限和磁盘空间。'
+            failure = error_fields(exc)
         finally:
             with self.lock:
                 transfer.state, transfer.error = outcome, error
+            if self.activity and transfer.diagnostic_id:
+                if failure:
+                    failure['error_code'] = transfer.error_code or 'weights_download_failed'
+                self.activity.record_diagnostic('tool_transfer', case_id=transfer.diagnostic_id, component='weights',
+                                                model=identifier, source=transfer.source or source, status=outcome,
+                                                downloaded=transfer.received, resumed_bytes=transfer.resumed,
+                                                total=sum(asset.size for asset in assets), retry_count=transfer.retries,
+                                                **failure)
+                if outcome == 'ready':
+                    self.activity.resolve_case('weights', transfer.diagnostic_id, identifier)
 
     def download_file(self, opener, asset, part, path, preferred, transfer):
         choices = (preferred,) if preferred in asset.sources else tuple(asset.sources)
@@ -478,12 +506,15 @@ class LocalModels:
                         self.download_range(opener, asset, source, part, transfer)
                     transfer.state = 'verifying'
                     if file_digest(part) != asset.sha256:
+                        transfer.error_code = 'tool_archive_checksum'
                         part.unlink()
                         raise DownloadFailed('下载文件 SHA-256 校验失败。')
                     transfer.check_pause()
                     part.replace(path)
                     return
                 except (OSError, HTTPException):
+                    transfer.retries += 1
+                    transfer.error_code = transfer.error_code or 'transfer_interrupted'
                     transfer.check_pause()
         raise DownloadFailed('可用下载源未能送达完整且校验通过的文件。已接收的进度会保留，可更换来源后重试。')
 
