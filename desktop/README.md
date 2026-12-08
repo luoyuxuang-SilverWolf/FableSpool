@@ -50,10 +50,10 @@ npm.cmd --prefix desktop run build:installer:local -- -- --locked
 
 ```powershell
 npm.cmd --prefix desktop run build:installer -- -- --locked
-powershell -NoProfile -ExecutionPolicy Bypass -File desktop/release-assets.ps1 -Notes docs/release-v0.3.5.md
+powershell -NoProfile -ExecutionPolicy Bypass -File desktop/release-assets.ps1 -Notes docs/release-v0.3.6.md
 ```
 
-将 `desktop/.build/releases/v0.3.5/` 下的安装包、签名、`latest.json` 和 `SHA256SUMS.txt` 一同附到 `v0.3.5` 草稿。审核附件与升级结果后，将它发布为最新稳定版。后续更新需继续使用同一密钥，并为对应版本生成签名和清单。
+将 `desktop/.build/releases/v0.3.6/` 下的安装包、签名、`latest.json` 和 `SHA256SUMS.txt` 一同附到 `v0.3.6` 草稿。审核附件与升级结果后，将它发布为最新稳定版。后续更新需继续使用同一密钥，并为对应版本生成签名和清单。
 
 ### 首次安装
 

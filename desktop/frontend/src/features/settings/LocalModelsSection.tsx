@@ -13,12 +13,13 @@ import {
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { normalizeError, workbenchRequest } from '@/api/tauri';
-import { queryKeys, useLocalModels } from '@/api/queries';
+import { queryKeys, useLocalModels, usePlanningModel } from '@/api/queries';
 import { useLayoutStore } from '@/stores/layout';
 import { usePreferencesStore } from '@/stores/preferences';
 import { Switch } from '@/components/ui/Switch';
 import { DiagnosticActions } from '@/components/ui/DiagnosticActions';
-import type { LocalModelRecord } from '@/types/api';
+import { StatusBadge } from '@/components/ui/StatusBadge';
+import type { LocalModelRecord, PlanningModelStatus } from '@/types/api';
 
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '0 B';
@@ -38,6 +39,69 @@ function modelRepoSubtitle(id: string, fallback?: string): string {
   if (id.includes('triposr')) return 'stabilityai/TripoSR · CUDA PyTorch';
   if (id.includes('triposg')) return 'VAST-AI-Research/TripoSG · Experimental';
   return fallback ?? id;
+}
+
+function PlanningModelCard() {
+  const qc = useQueryClient();
+  const openSettings = useLayoutStore((s) => s.openSettings);
+  const { data, error, isFetching, refetch } = usePlanningModel();
+  const [submitting, setSubmitting] = useState(false);
+  const [failure, setFailure] = useState('');
+  const active = data?.phase === 'starting' || data?.phase === 'downloading' || data?.phase === 'verifying';
+  const status = data?.installed && !active ? 'ready' : active ? data.phase! : data?.phase === 'failed' ? 'failed' : data?.service === 'ready' ? 'missing' : 'unmeasured';
+  const message = failure || (error ? normalizeError(error).message : data?.error);
+
+  const download = async () => {
+    setSubmitting(true);
+    setFailure('');
+    try {
+      const state = await workbenchRequest<PlanningModelStatus>('/api/local-models/planning', { action: 'download' });
+      qc.setQueryData(queryKeys.planningModel, state);
+    } catch (error) {
+      setFailure(normalizeError(error).message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <section aria-label="本地规划模型" className="lg:col-span-2 rounded-[16px] bg-[var(--surface-1)] border border-[var(--border)] p-5 flex flex-col gap-4">
+      <div className="flex items-start gap-3.5">
+        <div className="w-11 h-11 rounded-[12px] bg-[var(--surface-2)] flex items-center justify-center shrink-0 text-[var(--ink-soft)]">
+          <Cpu className="w-4 h-4" aria-hidden="true" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <h3 className="font-semibold text-[var(--ink)]">本地规划模型</h3>
+          {data && <p className="mt-1 text-xs text-[var(--muted)] break-all">{data.model} · Ollama 官方模型库</p>}
+          <div className="mt-2 flex items-center gap-2 text-xs text-[var(--muted)]">
+            Ollama 服务 <StatusBadge status={data?.service ?? 'unmeasured'} />
+          </div>
+        </div>
+        <StatusBadge status={status} customLabel={data?.installed && !active ? '模型已安装' : undefined} />
+      </div>
+      {active && (
+        <div className="flex flex-col gap-1.5 text-xs text-[var(--muted)]" aria-live="polite">
+          {data.source === 'official_fallback' && <span>正在使用备用下载连接获取 Ollama 官方文件</span>}
+          {Boolean(data.total) ? `${formatBytes(data.downloaded)} / ${formatBytes(data.total)}` :
+            data.phase === 'starting' ? '正在连接 Ollama 服务' : data.phase === 'verifying' ? '正在确认模型可用' : '正在连接模型仓库'}
+          <progress className="w-full" aria-label="规划模型下载进度" max={data.total || 1} value={data.total ? data.downloaded ?? 0 : undefined} />
+        </div>
+      )}
+      {message && <p className="text-xs text-[var(--danger)]" role="status">{message}</p>}
+      {data?.phase === 'failed' && data.diagnostic_id && <DiagnosticActions caseId={data.diagnostic_id} />}
+      <div className="flex flex-wrap items-center gap-2">
+        {data && !data.installed && (
+          <button type="button" className="studio-btn px-3 py-1.5 text-xs" disabled={active || submitting}
+            onClick={() => void download()}><Download className="w-3.5 h-3.5" />{data.phase === 'failed' ? '重试下载' : '下载规划模型'}</button>
+        )}
+        <button type="button" className="studio-btn px-3 py-1.5 text-xs" disabled={isFetching || submitting}
+          onClick={() => { setFailure(''); void refetch(); }}><SearchCheck className="w-3.5 h-3.5" />重新检测</button>
+        {data && data.service !== 'ready' && (
+          <button type="button" className="studio-btn px-3 py-1.5 text-xs" onClick={() => openSettings('tools')}>配置 Ollama</button>
+        )}
+      </div>
+    </section>
+  );
 }
 
 // Exact 2-column card grid layout matching Reference Image #3
@@ -145,6 +209,7 @@ export function LocalModelsSection() {
 
       {/* 2-Column Card Grid — Exact match to Image #3 */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <PlanningModelCard />
         {models.map((m) => {
           const isDownloading = m.state === 'downloading' || m.state === 'verifying' || m.state === 'pausing';
           const ready = m.managed ? m.state === 'ready' : Boolean(m.installed);

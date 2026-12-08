@@ -15,7 +15,7 @@ from .support_diagnostics import CASE_ID, TOOL_OUTPUT, diagnostic_scope, safe_fi
 
 
 ROUTE_PARTS = set(('api about adopt analyze apply artifacts backup cloud-settings commit config diagnostics export '
-                   'exports from-job groups jobs local-models migrate migration models parts pause preferences probe '
+                   'exports from-job groups jobs local-models migrate migration models parts pause planning preferences probe '
                    'providers queue repair retry rollback runtime settings smoke start status test tool-archive tool-install '
                    'live progress zip').split())
 UI_AREAS = {'generate', 'repair', 'settings'}
@@ -28,7 +28,7 @@ PREVIEW_BYTES = 64 * 1024
 DIAGNOSTIC_EVENTS = {
     'environment_snapshot', 'diagnostic_check', 'tool_setup', 'tool_preflight', 'tool_transfer',
     'tool_service', 'job_stage', 'job_attempt', 'job_result', 'cloud_stage', 'cloud_request',
-    'repair_run', 'operation_fault',
+    'repair_run', 'operation_fault', 'planner_pull', 'generation_preflight',
 }
 ISO_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})')
 ISSUES = {
@@ -49,6 +49,13 @@ ISSUES = {
     'transfer_interrupted': ('下载连接中断。', '恢复网络后继续下载。'),
     'weights_missing': ('工具缺少模型权重，或权重文件不完整。', '在本地模型页补全并校验权重。'),
     'weights_download_failed': ('模型权重下载未完成。', '在本地模型页检查下载来源并继续。'),
+    'planner_model_missing': ('Ollama 缺少规划模型。', '在本地模型页安装规划模型后重试。'),
+    'planner_service_unavailable': ('Ollama 未响应。', '在内置工具中配置或启动 Ollama。'),
+    'planner_pull_failed': ('Ollama 未能下载规划模型。', '查看本次 HTTP 状态和失败阶段，再重试下载。'),
+    'planner_registry_network': ('Ollama 无法稳定连接模型仓库。', '检查网络后重试模型下载。'),
+    'planner_registry_tls': ('模型仓库的网络证书校验失败。', '检查系统时间和证书，再重试。'),
+    'planner_registry_denied': ('模型仓库拒绝了下载。', '核对仓库可用性后重试。'),
+    'planner_registry_redirect': ('Ollama 无法访问模型仓库的下载节点。', '应用可改用校验过的官方文件下载。'),
     'geometry_gpu_oom': ('本地生成显存不足。', '释放显存后恢复任务。'),
     'gpu_out_of_memory': ('本地推理显存不足。', '释放显存后恢复任务。'),
     'geometry_timeout': ('等待几何结果超时。', '恢复任务并续查原任务进度。'),
@@ -59,7 +66,7 @@ ISSUES = {
 COMPONENT_LABELS = {
     'environment': '环境检测', 'blender': 'Blender', 'ollama': 'Ollama', 'comfy': 'ComfyUI',
     'freecad': 'FreeCAD', 'generation': '模型生成', 'cloud': '云端生成', 'repair': '打印修复',
-    'weights': '模型权重',
+    'weights': '模型权重', 'planner': '本地规划模型',
 }
 
 

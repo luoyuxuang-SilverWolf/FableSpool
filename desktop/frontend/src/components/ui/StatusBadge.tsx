@@ -29,6 +29,8 @@ const STATUS_MAP: Record<string, { label: string; tone: 'ok' | 'info' | 'warn' |
   unreachable: { label: '未连通', tone: 'danger' },
   start_failed: { label: '启动失败', tone: 'danger' },
   missing_config: { label: '未配置', tone: 'warn' },
+  missing_dependency: { label: '缺少依赖', tone: 'warn' },
+  invalid_response: { label: '响应异常', tone: 'warn' },
   missing: { label: '未下载', tone: 'muted' },
   unmeasured: { label: '未测', tone: 'muted' },
   awaiting_slice: { label: '待切片', tone: 'ok' },

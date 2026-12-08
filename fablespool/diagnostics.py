@@ -7,10 +7,10 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .jobs import CLOUD_MODELS, FILE_CLOUD_MODELS, LOCAL_CUSTOM, LOCAL_TRIPOSR
-from .model_catalog import LOCAL_TRIPOSG
+from .model_catalog import HUNYUAN_SURFACE_NODE, LOCAL_TRIPOSG
 from .support_diagnostics import error_fields
 from .tool_install import RUNTIME_DIR
-from .workflow import HUNYUAN_MODELS, WorkflowError, json_api, tool_environment
+from .workflow import HUNYUAN_MODELS, WorkflowError, json_api, ollama_has_model, tool_environment
 
 
 TOOL_GUIDES = {
@@ -78,9 +78,9 @@ def check(identifier, label, status, message, **evidence):
     return {'id': identifier, 'label': label, 'status': status, 'message': message, **evidence}
 
 
-def service_check(identifier, label, endpoint, expected_field, expected_type):
+def service_check(identifier, label, endpoint, expected_field, expected_type, timeout=2):
     try:
-        payload = json_api(endpoint, local=True, timeout=2)
+        payload = json_api(endpoint, local=True, timeout=timeout)
     except WorkflowError as error:
         if error.code == 'endpoint_unreachable':
             return check(identifier, label, 'unreachable', '启动本机服务并核对端口后重试。',
@@ -92,18 +92,26 @@ def service_check(identifier, label, endpoint, expected_field, expected_type):
     return check(identifier, label, 'ready', '本机服务已响应。'), payload[expected_field]
 
 
-def ollama_checks(settings):
-    service, models = service_check('ollama', 'Ollama', settings.ollama + '/api/tags', 'models', list)
+def service_probe(settings, name, timeout=2):
+    if name == 'ollama':
+        return service_check(name, 'Ollama', settings.ollama + '/api/tags', 'models', list, timeout)
+    return service_check(name, 'ComfyUI', settings.comfy + '/system_stats', 'system', dict, timeout)
+
+
+def ollama_checks(settings, model=None):
+    service, models = service_probe(settings, 'ollama')
     if models is None:
         return [service]
-    tag = settings.ollama_model if ':' in settings.ollama_model else settings.ollama_model + ':latest'
-    installed = any(isinstance(item, dict) and tag in (item.get('name'), item.get('model')) for item in models)
+    model = model or settings.ollama_model
+    tag = model if ':' in model.rsplit('/', 1)[-1] else model + ':latest'
+    installed = ollama_has_model(models, tag)
     message = '{} 已就绪。'.format(tag) if installed else '请下载 {} 后重新检查。'.format(tag)
     return [service, check('ollama_model', '本地规划模型', 'ready' if installed else 'missing_dependency', message)]
 
 
-def comfy_checks(settings, model):
-    service, _ = service_check('comfy', 'ComfyUI', settings.comfy + '/system_stats', 'system', dict)
+def comfy_checks(settings, model, service=None):
+    if service is None:
+        service, _ = service_probe(settings, 'comfy')
     try:
         graph = settings.workflow(local_model=model)
         if not any(node['inputs'].get('image') == 'FABLE_FRONT' for node in graph.values()):
@@ -118,6 +126,13 @@ def comfy_checks(settings, model):
     checks = [service, workflow]
     if model in HUNYUAN_MODELS and service['status'] == 'ready':
         label, checkpoint, _ = HUNYUAN_MODELS[model]
+        try:
+            nodes = json_api(settings.comfy + '/object_info/' + HUNYUAN_SURFACE_NODE, local=True, timeout=3)
+        except WorkflowError:
+            nodes = {}
+        if HUNYUAN_SURFACE_NODE not in nodes:
+            workflow.update(status='invalid_config', error_code='geometry_runtime_missing',
+                            message='ComfyUI 缺少混元曲面节点。请使用「内置工具」启动应用管理的 ComfyUI 后复检。')
         try:
             endpoint = settings.comfy + '/object_info/ImageOnlyCheckpointLoader'
             node = json_api(endpoint, local=True, timeout=3)['ImageOnlyCheckpointLoader']

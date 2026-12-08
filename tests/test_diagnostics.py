@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 from fablespool.desktop_production import DesktopProduction
 from fablespool.diagnostics import diagnose, tool_candidates, tool_check
+from fablespool.model_catalog import HUNYUAN_SURFACE_NODE
 from fablespool.workflow import HUNYUAN_CHECKPOINT, Settings, WorkflowError, fetch
 
 
@@ -38,6 +39,8 @@ class EnvironmentTest(unittest.TestCase):
             def reply(url, **_):
                 if url.endswith('/api/tags'):
                     return {'models': [{'name': 'qwen2.5:3b'}]}
+                if url.endswith('/object_info/' + HUNYUAN_SURFACE_NODE):
+                    return {HUNYUAN_SURFACE_NODE: {}}
                 if url.endswith('/object_info/ImageOnlyCheckpointLoader'):
                     return {'ImageOnlyCheckpointLoader': {'input': {'required': {'ckpt_name': [[HUNYUAN_CHECKPOINT]]}}}}
                 return {'system': {}}
@@ -54,12 +57,21 @@ class EnvironmentTest(unittest.TestCase):
                 responses = [
                     {'models': [{'name': 'qwen2.5:3b'}]},
                     {'system': {}},
+                    {HUNYUAN_SURFACE_NODE: {}},
                     {'ImageOnlyCheckpointLoader': {'input': {'required': {'ckpt_name': [checkpoints]}}}},
                 ]
                 with patch('fablespool.diagnostics.json_api', side_effect=responses):
                     checks = {item['id']: item['status'] for item in diagnose(settings, 'local', 'figurine')['checks']}
                 self.assertEqual(checks['workflow'], 'ready')
                 self.assertEqual(checks['comfy_model'], 'ready' if checkpoints else 'missing_dependency')
+
+    def test_builtin_workflow_distinguishes_missing_node_from_missing_weight(self):
+        responses = [{'models': []}, {'system': {}}, {},
+                     {'ImageOnlyCheckpointLoader': {'input': {'required': {'ckpt_name': [[HUNYUAN_CHECKPOINT]]}}}}]
+        with patch('fablespool.diagnostics.json_api', side_effect=responses):
+            checks = {item['id']: item for item in diagnose(Settings(), 'local', 'figurine')['checks']}
+        self.assertEqual(checks['workflow']['error_code'], 'geometry_runtime_missing')
+        self.assertEqual(checks['comfy_model']['status'], 'ready')
 
     def test_cloud_diagnostics_report_configuration_without_network_or_credentials(self):
         settings = Settings({'DASHSCOPE_API_KEY': 'test-only-key', 'TENCENTCLOUD_SECRET_ID': 'test-only-id',

@@ -344,6 +344,10 @@ async fn workbench_request(
             route,
             "/api/diagnostics" | "/api/diagnostics/repair" | "/api/cloud-settings/test"
         ) || route == "/api/repair/from-job"
+            || (body.is_some()
+                && (route == "/api/jobs"
+                    || (route.starts_with("/api/jobs/")
+                        && (route.ends_with("/retry") || route.ends_with("/clone")))))
             || (route.starts_with("/api/repair/")
                 && ["/analyze", "/apply", "/adopt", "/rollback"]
                     .iter()

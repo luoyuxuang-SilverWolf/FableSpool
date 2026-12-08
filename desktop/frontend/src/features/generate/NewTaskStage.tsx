@@ -39,6 +39,7 @@ export function NewTaskStage({
   const {
     submitting,
     submitError,
+    submitSettings,
     setSubmitError,
     submitTask,
     showExtraViews,
@@ -122,9 +123,14 @@ export function NewTaskStage({
             </div>
 
             {submitError && (
-              <div className="rounded-[12px] bg-[var(--danger-soft)] border border-[var(--danger)]/35 px-3.5 py-2.5 flex items-center gap-2 text-xs text-[var(--danger)]">
+              <div role="alert" className="rounded-[12px] bg-[var(--danger-soft)] border border-[var(--danger)]/35 px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-xs text-[var(--danger)]">
                 <AlertCircle className="w-4 h-4 shrink-0" />
                 <span>{submitError}</span>
+                {submitSettings && (
+                  <button type="button" className="studio-btn px-2 py-1 text-xs" onClick={() => openSettings(submitSettings)}>
+                    {submitSettings === 'local' ? '打开本地模型' : '打开内置工具'}
+                  </button>
+                )}
               </div>
             )}
 

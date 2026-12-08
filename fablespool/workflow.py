@@ -360,11 +360,29 @@ def image_data_url(path):
     return 'data:image/{};base64,{}'.format(mime, image_data(path))
 
 
+def ollama_has_model(models, name):
+    tag = name if ':' in name.rsplit('/', 1)[-1] else name + ':latest'
+    return isinstance(models, list) and any(
+        isinstance(item, dict) and tag in (item.get('name'), item.get('model')) for item in models)
+
+
 def agent_reply(settings, job, prompt, schema, directory, with_views=False):
     if job['request']['mode'] == 'local' or job['models'].keys() & FILE_MODEL_FIELDS:
-        response = json_api(settings.ollama + '/api/generate', {
-            'model': job['models']['planning'], 'prompt': prompt, 'format': schema, 'stream': False, 'keep_alive': 0,
-        }, local=True, timeout=180)
+        model = job['models']['planning']
+        try:
+            response = json_api(settings.ollama + '/api/generate', {
+                'model': model, 'prompt': prompt, 'format': schema, 'stream': False, 'keep_alive': 0,
+            }, local=True, timeout=180)
+        except EndpointHTTPError as error:
+            if error.status == 404:
+                try:
+                    models = json_api(settings.ollama + '/api/tags', local=True, timeout=2).get('models')
+                except WorkflowError:
+                    models = None
+                if isinstance(models, list) and not ollama_has_model(models, model):
+                    error.code = 'planner_model_missing'
+                    error.args = ('请先在「本地模型」下载 {}。'.format(model),)
+            raise
         return response.get('response')
     else:
         if not settings.ali_key:
@@ -1600,6 +1618,8 @@ def plan_recovery(job, directory, stage, error, persist):
     else:
         local_stage = stage not in ('plan', 'references', 'geometry')
         retryable = error.code == 'tool_timeout' if local_stage else error.code in RETRIABLE_FAILURES
+        if isinstance(error, EndpointHTTPError) and 400 <= error.status < 500 and error.status not in (408, 429):
+            retryable = False
         if not retryable or local_stage and any(entry['action'] == 'resume' and entry['stage'] == stage
                                                for entry in current):
             return False

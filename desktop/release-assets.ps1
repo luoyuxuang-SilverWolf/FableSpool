@@ -4,7 +4,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json
+$config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'src-tauri/tauri.conf.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $version = $config.version
 if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'The stable update manifest requires a stable version.' }
 $repo = 'luoyuxuang-SilverWolf/FableSpool'

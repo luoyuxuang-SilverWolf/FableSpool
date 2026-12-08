@@ -2,7 +2,6 @@
 
 import json
 import os
-import socket
 import sqlite3
 import subprocess
 import webbrowser
@@ -20,7 +19,7 @@ from .artifacts import MANIFEST, available_artifacts, delivery_checks, file_size
 from .cloud_run import cloud_figurine, cloud_provider
 from .cloud_models import CLOUD_MODELS
 from .cloud_settings import CloudSettings
-from .diagnostics import TOOL_GUIDES, diagnose, tool_candidates, tool_check
+from .diagnostics import TOOL_GUIDES, comfy_checks, diagnose, ollama_checks, service_probe, tool_candidates, tool_check
 from .exports import ExportLocation, save_files
 from .jobs import FILE_CLOUD_MODELS, FILE_MODEL_FIELDS, JobStore
 from .model_catalog import LOCAL_CAPABILITIES, needs_comfy
@@ -28,6 +27,7 @@ from .local_task import cancel_comfy, run_local_process
 from .local_services import DESKTOP_COMFY_PORT, OLLAMA_ADDRESS, local_services, managed_service_files
 from .migration import Migration
 from .model_files import MODEL_FILES
+from .planning_model import PULL_PHASES, PlanningModel
 from .progress import event
 from .repair import REPAIR_FILES, REPAIR_PROJECT, RepairWorkspace
 from .support_diagnostics import active_diagnostics, diagnostic, environment_fields, error_fields, file_evidence
@@ -36,7 +36,7 @@ from .recipes import INCOMPATIBLE, compatible
 from .tool_install import (COMFY_PACKAGES, ToolInstallError, identify_archive, install_tool, release as tool_release,
                            supported as can_install_tools)
 from .workbench import CLOUD_SETTINGS_PATH, JOB_PATH, LOCAL_MODEL_ACTION, Workbench, can_bundle, job_asset
-from .workflow import Settings, WorkflowError, json_api
+from .workflow import Settings, WorkflowError
 
 
 PROVIDER_CONSOLES = {
@@ -75,6 +75,7 @@ class DesktopProduction:
         self.workbench.local_models.activity = self.activity
         self.services = ExitStack()
         self.launches = {}
+        self.service_lock = Lock()
         self.lock = Lock()
         self.repair_environment_lock = Lock()
         self.install_tools_lock = Lock()
@@ -82,6 +83,7 @@ class DesktopProduction:
         self.tool_downloads_file = self.store.root / 'tool-downloads.json'
         self.migration = Migration(self.store, self.cloud, self.lock)
         self.stop = Event()
+        self.planner = PlanningModel(self.activity, self.open_diagnosis, self.ensure_planner_service, self.stop)
         self.runtime_file = self.store.root / 'runtime-preferences.json'
         self.keep_awake = True
         if self.runtime_file.is_file():
@@ -142,7 +144,7 @@ class DesktopProduction:
             self.power_worker.join(timeout=1)
         self.worker.join(timeout=1)
         self.cloud_worker.join(timeout=1)
-        with self.lock:
+        with self.service_lock:
             self.services.close()
 
     def manage_wake_state(self):
@@ -175,7 +177,7 @@ class DesktopProduction:
         with self.lock, self.workbench.local_models.lock:
             if self.install_tools_lock.locked():
                 raise ValueError('请等待工具安装结束，再更换工具目录。')
-            if self.workbench.local_models.busy():
+            if self.workbench.local_models.busy() or self.planner.busy():
                 raise ValueError('请暂停本地模型下载，再更换工具目录。')
             with self.store.connection() as db:
                 if db.execute("""SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'pausing')
@@ -190,10 +192,10 @@ class DesktopProduction:
             write_json(self.tools_file, {'tools': str(location)})
             self.tools_warning = ''
             if tools != self.cloud.base.tools:
-                self.services.close()
-                self.launches.clear()
-                self.tool_install_progress = None
-                with self.cloud.lock:
+                with self.service_lock, self.cloud.lock:
+                    self.services.close()
+                    self.launches.clear()
+                    self.tool_install_progress = None
                     self.cloud.base = settings
             return {'path': str(tools)}
 
@@ -206,39 +208,128 @@ class DesktopProduction:
             needed.append('comfy')
         if only:
             needed = [name for name in needed if name == only]
-        with self.lock:
+        with self.service_lock:
+            if self.stop.is_set():
+                return {}
+            settings = self.cloud.base
             for name in needed:
                 previous = self.launches.get(name)
                 if previous and previous[0].poll() is None:
                     continue
+                self.launches.pop(name, None)
+                log_path = self.service_log(name)
+                offset = file_size(log_path)
                 processes = self.services.enter_context(local_services(
-                    self.cloud.base, self.store.root, planning=name == 'ollama', geometry=name == 'comfy'))
+                    settings, self.store.root, planning=name == 'ollama', geometry=name == 'comfy'))
                 if processes:
-                    self.launches[name] = (processes[0], monotonic())
-            launches = [(name, urlsplit(getattr(self.cloud.base, name)).port, *self.launches[name])
-                        for name in needed if name in self.launches]
+                    self.launches[name] = (processes[0], monotonic(), offset)
+            launches = {name: self.launches.get(name) for name in needed}
         outcomes = {}
         if wait:
-            for name, port, process, started in launches:
-                reached_port = False
-                while not self.stop.is_set() and process.poll() is None and monotonic() - started < wait_limit:
+            for name, launch in launches.items():
+                began = monotonic()
+                process, started, offset = launch if launch else (None, began, 0)
+                port = urlsplit(getattr(settings, name)).port
+                reached_api = False
+                while not self.stop.is_set():
                     if should_stop and should_stop():
-                        return
-                    try:
-                        with socket.create_connection(('127.0.0.1', port), timeout=.35):
-                            reached_port = True
-                            break
-                    except OSError:
-                        self.stop.wait(.4)
+                        return outcomes
+                    check, _ = service_probe(settings, name, timeout=1)
+                    reached_api = check['status'] == 'ready'
+                    if (reached_api or process is None or process.poll() is not None or
+                            monotonic() - began >= wait_limit):
+                        break
+                    self.stop.wait(.4)
                 if not self.stop.is_set():
-                    outcomes[name] = reached_port
-                    exit_code = process.poll()
-                    diagnostic('tool_service', tool=name, phase='startup', port=port, port_open=reached_port,
-                               elapsed_ms=round((monotonic() - started) * 1000),
-                               status='ok' if reached_port else 'failed',
-                               error_code=None if reached_port else ('service_exit' if exit_code is not None else 'service_start_timeout'),
-                               exit_code=exit_code, evidence=file_evidence(self.store.root / ('comfyui.log' if name == 'comfy' else 'ollama.log')))
+                    exit_code = process.poll() if process else None
+                    warming = process is not None and exit_code is None and monotonic() - started < 90
+                    outcomes[name] = 'ready' if reached_api else 'starting' if warming else 'failed'
+                    diagnostic('tool_service', tool=name, phase='startup', port=port,
+                               elapsed_ms=round((monotonic() - began) * 1000), timeout_ms=wait_limit * 1000,
+                               status=outcomes[name], exit_code=exit_code,
+                               error_code=None if reached_api or warming else (
+                                   'service_exit' if exit_code is not None else 'service_start_timeout' if process else
+                                   check.get('error_code', 'service_invalid_response')),
+                               evidence=file_evidence(self.service_log(name), offset) if launch and not reached_api else ())
         return outcomes
+
+    def service_log(self, name):
+        return self.store.root / ('comfyui.log' if name == 'comfy' else 'ollama.log')
+
+    def install_status(self):
+        progress = self.tool_install_progress
+        if not progress or progress['phase'] != 'starting':
+            return progress
+        name = progress['tool']
+        check, _ = service_probe(self.cloud.base, name, timeout=.6)
+        launch = self.launches.get(name)
+        if check['status'] == 'ready':
+            state, error_code, message = 'completed', None, None
+        elif launch and launch[0].poll() is None and monotonic() - launch[1] < 90:
+            return progress
+        else:
+            state, error_code, message = 'failed', 'service_start_failed', '工具已安装，服务尚未就绪。请查看诊断并重新检测。'
+        case = progress['diagnostic_id']
+        with self.lock:
+            if self.tool_install_progress is progress:
+                self.activity.record_diagnostic('tool_setup', case_id=case, component=name, tool=name,
+                                                phase=state, previous_phase='starting', error_code=error_code,
+                                                evidence=file_evidence(self.service_log(name), launch[2]) if launch and message else ())
+                if state == 'completed':
+                    self.activity.resolve_case(name, case)
+                self.tool_install_progress = {**progress, 'phase': state, 'error': message}
+            return self.tool_install_progress
+
+    def ensure_planner_service(self):
+        return self.start_services('local', 'figurine', only='ollama', wait=True)
+
+    def start_planner_download(self):
+        with self.lock:
+            if self.stop.is_set():
+                raise ApiError('工作台正在关闭，请重新打开后重试。', 'queue_unavailable', 503)
+            self.planner.start(self.cloud.base)
+
+    def check_job_dependencies(self, settings, request, models, *, saved_plan=False):
+        mode, kind = request['mode'], request['kind']
+        if not saved_plan and mode == 'local':
+            checks = ollama_checks(settings, models['planning'])
+            files = managed_service_files(settings, 'ollama')
+            if checks[0]['status'] == 'unreachable' and files and all(path.is_file() for path in files):
+                self.start_services('local', kind, only='ollama', wait=True, wait_limit=8)
+                checks = ollama_checks(settings, models['planning'])
+            if checks[0]['status'] != 'ready':
+                self.dependency_error('启动 Ollama 并检查本地规划模型后，再开始生成。', 'planner_service_unavailable', 'local')
+            if checks[1]['status'] != 'ready':
+                self.dependency_error('请先在「本地模型」下载 {}。'.format(models['planning']), 'planner_model_missing', 'local')
+        if mode != 'local':
+            return
+        if kind == 'figurine' and needs_comfy(models.get('local_model')):
+            identifier = models['local_model']
+            service, _ = service_probe(settings, 'comfy')
+            if service['status'] != 'ready':
+                files = managed_service_files(settings, 'comfy')
+                if not files or any(not path.is_file() for path in files):
+                    self.dependency_error('请先在「内置工具」配置 ComfyUI。', 'generation_tool_missing', 'tools')
+                self.start_services('local', kind, local_model=identifier, only='comfy', wait=True, wait_limit=20)
+                service, _ = service_probe(settings, 'comfy')
+            if service['status'] != 'ready':
+                self.dependency_error('ComfyUI 尚未就绪。请在「内置工具」确认启动状态。', 'generation_tool_starting', 'tools')
+            for check in comfy_checks(settings, identifier, service=service)[1:]:
+                if check['status'] != 'ready':
+                    reason, destination = ('generation_weights_missing', 'local') if check['status'] == 'missing_dependency' else (
+                        'generation_workflow_invalid', 'tools')
+                    self.dependency_error(check['message'], reason, destination)
+        tool = 'freecad' if kind == 'dimension' else 'blender'
+        if tool_check(tool, getattr(settings, tool), 'FABLE_' + tool.upper())['status'] != 'ready':
+            self.dependency_error('请先在「内置工具」配置 {}。'.format('FreeCAD' if kind == 'dimension' else 'Blender'),
+                                  'generation_tool_missing', 'tools')
+
+    def dependency_error(self, message, code, destination):
+        component = 'planner' if code.startswith('planner_') else 'environment'
+        case_id = self.open_diagnosis(component)
+        self.activity.record_diagnostic('generation_preflight', case_id=case_id, component=component,
+                                        status='blocked', error_code=code)
+        raise ApiError(message, code, 409, details={'diagnostic_id': case_id, 'settings_section': destination})
 
     def describe_diagnostics(self, result, local_model=None):
         settings = self.cloud.base
@@ -269,7 +360,14 @@ class DesktopProduction:
                 elif name == 'blender' and can_install_tools():
                     check.update(repair_action='install_blender', repair_label='下载 Blender')
             if name == 'ollama_model' and settings.ollama == OLLAMA_ADDRESS:
-                check['repair_action'] = name
+                progress = self.planner.progress(settings)
+                if progress.get('phase') in PULL_PHASES:
+                    check.update(status='starting', message='正在下载或校验规划模型。', model_download=name,
+                                 downloaded=progress.get('downloaded'), total=progress.get('total'))
+                else:
+                    check['repair_action'] = name
+                    if progress.get('phase') == 'failed':
+                        check.update(message=progress['error'], error_code=progress['error_code'])
             if name in ('ollama', 'comfy') and state == 'unreachable':
                 files = managed_service_files(settings, name)
                 missing = next((file for file in files if not file.is_file()), None)
@@ -285,7 +383,7 @@ class DesktopProduction:
                         check.update(repair_action='install_' + name, repair_label='下载并配置')
                 elif files:
                     previous = self.launches.get(name)
-                    if previous and previous[0].poll() is None:
+                    if previous and previous[0].poll() is None and monotonic() - previous[1] < 90:
                         check.update(status='starting', message='服务正在启动。请稍后重新检测，启动失败时可查看 production 中的服务日志。')
                     else:
                         check['repair_action'] = name
@@ -303,7 +401,7 @@ class DesktopProduction:
             name, state = item['id'], item['status']
             component = name if name in ('blender', 'freecad', 'ollama', 'comfy') else 'environment'
             if name in ('ollama_model', 'comfy_model'):
-                component = 'weights'
+                component = 'planner' if name == 'ollama_model' else 'weights'
             active = self.activity.active_case(component)
             failed = state not in ('ready', 'configured', 'starting')
             if not failed and not active:
@@ -316,7 +414,7 @@ class DesktopProduction:
             if failed:
                 item['diagnostic_id'] = case_id
                 details['error_code'] = details['error_code'] or (
-                    'weights_missing' if component == 'weights' else 'environment_invalid')
+                    'weights_missing' if component in ('planner', 'weights') else 'environment_invalid')
             resolved = getattr(settings, component, None)
             if component in ('blender', 'freecad') and resolved:
                 path = Path(resolved)
@@ -494,16 +592,19 @@ class DesktopProduction:
                     ready_service = {}
                     if name == 'blender':
                         self.select_blender(path / 'blender.exe')
-                    else:
+                    elif managed_service_files(self.cloud.base, name):
                         ready_service = self.start_services(*target[:3], local_model=target[3], only=name, wait=True, wait_limit=25)
                     pending = self.pending_tool_downloads()
                     if name in pending:
                         pending.pop(name)
                         self.save_tool_downloads(pending)
-                    if ready_service and ready_service.get(name) is False:
+                    if ready_service.get(name) == 'failed':
                         raise ToolInstallError('工具已安装，服务启动失败。请查看本次诊断再重新检测。', 'service_start_failed')
-                    progress('completed', 0, 0)
-                    self.activity.resolve_case(name, case_id)
+                    if ready_service.get(name) == 'starting':
+                        progress('starting', 0, 0)
+                    else:
+                        progress('completed', 0, 0)
+                        self.activity.resolve_case(name, case_id)
                 except (OSError, ValueError, HTTPException, WorkflowError) as error:
                     message = str(error) if isinstance(error, ValueError) else '工具配置未完成。重新配置可继续已下载的部分，或导入官方包。'
                     last = self.tool_install_progress
@@ -550,9 +651,7 @@ class DesktopProduction:
                         with self.activity.scoped(case_id, action):
                             self.start_services(*target[:3], local_model=target[3], only=action, wait=True, wait_limit=25)
                     elif action == 'ollama_model':
-                        settings = self.cloud.base
-                        json_api(settings.ollama + '/api/pull', {'model': settings.ollama_model, 'stream': False},
-                                 local=True, timeout=600)
+                        self.start_planner_download()
                     elif action == 'comfy_model':
                         settings = self.cloud.base
                         identifier = target[3] or settings.default_local_model
@@ -599,11 +698,11 @@ class DesktopProduction:
                             should_stop=lambda: self.store.get(job['id'])['status'] == 'pausing')
 
     def stop_owned_comfy(self):
-        with self.lock:
+        with self.service_lock:
             previous = self.launches.get('comfy')
             if not previous:
                 return False
-            process, _ = previous
+            process = previous[0]
             if process.poll() is not None:
                 return False
             if os.name == 'nt':
@@ -635,7 +734,7 @@ class DesktopProduction:
     def prepare_update(self):
         with self.lock, self.workbench.local_models.lock, self.store.connection() as db:
             running = db.execute("SELECT 1 FROM jobs WHERE status IN ('running', 'pausing') AND can_execute(request) LIMIT 1").fetchone()
-            if running or self.repair_environment_lock.locked() or self.repair.lock.locked() or self.workbench.local_models.busy() or (
+            if running or self.repair_environment_lock.locked() or self.repair.lock.locked() or self.workbench.local_models.busy() or self.planner.busy() or (
                     self.migration.thread and self.migration.thread.is_alive()):
                 raise ApiError('生成、修复、迁移、工具配置或模型下载正在运行。请等操作结束再开始更新。', 'update_workspace_busy', 409)
             backup_dir = self.store.root / '.update-backups'
@@ -717,7 +816,13 @@ class DesktopProduction:
                     value = self.repair.change(identifier, action, body)
                 return {'value': value, 'assets': {}}
         if target.path == '/api/diagnostics/tool-install' and body is None:
-            return {'value': self.tool_install_progress, 'assets': {}}
+            return {'value': self.install_status(), 'assets': {}}
+        if target.path == '/api/local-models/planning':
+            if isinstance(body, dict) and body == {'action': 'download'}:
+                self.start_planner_download()
+            elif body is not None:
+                raise ValueError('请选择下载本地规划模型。')
+            return {'value': self.planner.status(self.cloud.base), 'assets': {}}
         if target.path == '/api/diagnostics/tool-archive' and isinstance(body, dict):
             name, variant = body.get('tool'), body.get('comfy_package', 'nvidia_cu126')
             if name not in ('ollama', 'comfy') or not isinstance(variant, str) or variant not in COMFY_PACKAGES:
@@ -748,7 +853,7 @@ class DesktopProduction:
             if match and match[2] == 'retry' and body is not None:
                 self.activity.record_diagnostic('job_attempt', case_id=match[1], job_id=match[1], component='generation',
                                                 phase='retry', status='requested')
-            value, _ = self.workbench.request(path, body)
+            value, _ = self.workbench.request(path, body, preflight=self.check_job_dependencies)
         if isinstance(value, dict) and target.path == '/api/jobs' and body is None and 'items' in value:
             value['worker_online'] = self.workers_online()
         assets = {}

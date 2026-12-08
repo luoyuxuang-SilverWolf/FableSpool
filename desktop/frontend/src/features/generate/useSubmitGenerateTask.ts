@@ -35,7 +35,8 @@ export function useSubmitGenerateTask() {
   const autoSwitchLiveTab = usePreferencesStore((s) => s.autoSwitchLiveTab);
 
   const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submissionIssue, setSubmissionIssue] = useState<{ message: string; settings?: 'local' | 'tools' } | null>(null);
+  const setSubmitError = (message: string | null) => setSubmissionIssue(message ? { message } : null);
 
   const cloudProviders = config?.cloud_catalog?.providers ?? {};
   const enabledProviders = usePreferencesStore((s) => s.enabledProviders);
@@ -180,7 +181,8 @@ export function useSubmitGenerateTask() {
         qc.invalidateQueries({ queryKey: queryKeys.config });
       }
       if (err.code === 'operation_reconciled') void qc.invalidateQueries({ queryKey: ['jobs'] });
-      setSubmitError(err.message);
+      const destination = err.details?.settings_section;
+      setSubmissionIssue({ message: err.message, settings: destination === 'local' || destination === 'tools' ? destination : undefined });
     } finally {
       setSubmitting(false);
     }
@@ -188,7 +190,8 @@ export function useSubmitGenerateTask() {
 
   return {
     submitting,
-    submitError,
+    submitError: submissionIssue?.message,
+    submitSettings: submissionIssue?.settings,
     setSubmitError,
     submitTask,
     activeLocalModel,

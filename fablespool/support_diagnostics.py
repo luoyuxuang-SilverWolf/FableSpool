@@ -90,6 +90,8 @@ def safe_fields(fields):
             result[key] = value
         elif key == 'request_id' and isinstance(value, str) and REQUEST_ID.fullmatch(value):
             result[key] = value
+        elif key == 'planning_model' and isinstance(value, str) and re.fullmatch(r'[a-zA-Z0-9_.-]{1,64}(?::[a-zA-Z0-9_.-]{1,32})?', value):
+            result[key] = value
         elif key in ('app_version', 'python_version', 'os_version', 'driver_version', 'workflow') and isinstance(value, str) and VERSION.fullmatch(value):
             result[key] = value
         elif key == 'gpu' and isinstance(value, str) and re.fullmatch(

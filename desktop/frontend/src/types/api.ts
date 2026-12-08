@@ -504,6 +504,19 @@ export interface LocalModelsStatus {
   sources: Record<string, string>;
 }
 
+export interface PlanningModelStatus {
+  model: string;
+  service: string;
+  service_message: string;
+  source?: 'official_fallback';
+  installed: boolean;
+  phase?: 'starting' | 'downloading' | 'verifying' | 'completed' | 'failed';
+  downloaded?: number;
+  total?: number;
+  error?: string;
+  diagnostic_id?: string;
+}
+
 // ---------- Storage, Export & Migration ----------
 
 export interface ExportLocationInfo {

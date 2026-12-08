@@ -14,7 +14,7 @@ const EVENT_LABELS: Record<string, string> = {
 };
 const COMPONENTS = {
   environment: '环境', blender: 'Blender', ollama: 'Ollama', comfy: 'ComfyUI', freecad: 'FreeCAD',
-  weights: '模型权重', generation: '本地生成', cloud: '云端生成', repair: '打印修复',
+  weights: '模型权重', planner: '本地规划模型', generation: '本地生成', cloud: '云端生成', repair: '打印修复',
 };
 const STATUS_LABELS: Record<string, string> = {
   ok: '成功', partial: '部分完成', error: '失败', failed: '失败', requested: '已请求',

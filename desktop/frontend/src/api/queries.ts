@@ -12,6 +12,7 @@ import type {
   LegacyEngineStatus,
   LocalModelsStatus,
   MigrationStatus,
+  PlanningModelStatus,
   RepairOperationState,
   RepairProjectDetail,
   RepairProjectSummary,
@@ -29,6 +30,7 @@ export const queryKeys = {
   cloudSettings: ['cloud-settings'] as const,
   cloudHistory: ['cloud-history'] as const,
   localModels: ['local-models'] as const,
+  planningModel: ['planning-model'] as const,
   exportLocation: ['export-location'] as const,
   migrationStatus: ['migration-status'] as const,
   legacyImportStatus: ['legacy-import-status'] as const,
@@ -187,6 +189,18 @@ export function useLocalModels(enabled = true) {
       const models = query.state.data?.models;
       const busy = models?.some((m) => m.readiness?.phase || m.state === 'downloading' || m.state === 'pausing' || m.state === 'verifying');
       return busy ? 1000 : false;
+    },
+  });
+}
+
+export function usePlanningModel() {
+  return useQuery({
+    queryKey: queryKeys.planningModel,
+    queryFn: ({ signal }) => workbenchRequest<PlanningModelStatus>('/api/local-models/planning', undefined, signal),
+    enabled: isTauriRuntime(),
+    refetchInterval: (query) => {
+      const phase = query.state.data?.phase;
+      return phase === 'starting' || phase === 'downloading' || phase === 'verifying' ? 1000 : false;
     },
   });
 }

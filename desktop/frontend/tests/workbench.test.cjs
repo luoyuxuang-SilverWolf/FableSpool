@@ -115,6 +115,31 @@ test('generation detail polls through active states and stops at the terminal st
   assert.equal(useJobLive('job', true).refetchInterval(state('blocked')), false);
 });
 
+test('planning card reconnects to the engine transfer and offers retry with diagnostics', async () => {
+  let state = { model: 'qwen2.5:3b', service: 'ready', installed: false, phase: 'downloading', downloaded: 1024, total: 2048 };
+  const actions = [];
+  const noop = () => {};
+  const { LocalModelsSection } = loadModule('features/settings/LocalModelsSection.tsx', {
+    '@/api/queries': { useLocalModels: () => ({ data: { models: [] } }), usePlanningModel: () => ({ data: state, refetch: noop }),
+      queryKeys: { planningModel: ['planning-model'] } },
+    '@/api/tauri': { workbenchRequest: async (route, body) => { actions.push([route, body]); return state; } },
+    '@/stores/layout': { useLayoutStore: () => noop },
+    '@/stores/preferences': { usePreferencesStore: () => noop },
+    '@/components/ui/DiagnosticActions': { DiagnosticActions: function DiagnosticActions() {} },
+    '@tanstack/react-query': { useQueryClient: () => ({ setQueryData: noop }) },
+  });
+  const card = () => elements(LocalModelsSection()).find((element) => element.type?.name === 'PlanningModelCard').type();
+  const progress = () => elements(card()).find((element) => element.type === 'progress');
+  assert.equal(progress().props.value, 1024);
+  state = { ...state, downloaded: 1700 };
+  assert.equal(progress().props.value, 1700);
+  state = { ...state, phase: 'failed', error: '模型仓库连接中断', diagnostic_id: 'a'.repeat(32) };
+  assert.match(renderedText(card()), /模型仓库连接中断/);
+  assert.equal(elements(card()).find((element) => element.type?.name === 'DiagnosticActions').props.caseId, 'a'.repeat(32));
+  elements(card()).find((element) => element.type === 'button' && renderedText(element) === '重试下载').props.onClick();
+  assert.deepEqual(actions, [['/api/local-models/planning', { action: 'download' }]]);
+});
+
 test('environment progress reconnects to a running download after leaving the tools page', async (t) => {
   const tick = () => new Promise((resolve) => setImmediate(resolve));
   const originalWindow = global.window;

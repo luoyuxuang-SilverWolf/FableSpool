@@ -15,7 +15,7 @@ import { useGenerateDraftStore } from '@/stores/generateDraft';
 
 interface ToolInstallProgress {
   tool: 'ollama' | 'comfy' | 'blender';
-  phase: 'checking' | 'downloading' | 'verifying' | 'unpacking' | 'recovering' | 'configuring' | 'completed' | 'failed';
+  phase: 'checking' | 'downloading' | 'verifying' | 'unpacking' | 'recovering' | 'configuring' | 'starting' | 'completed' | 'failed';
   downloaded: number;
   total: number;
   error?: string;
@@ -25,7 +25,7 @@ interface ToolInstallProgress {
 const TOOL_NAMES = { ollama: 'Ollama', comfy: 'ComfyUI', blender: 'Blender' };
 const INSTALL_PHASE = {
   checking: '核对工具包', downloading: '下载中', verifying: '校验中', unpacking: '解压中',
-  recovering: '备份不完整的工具目录', configuring: '配置中', completed: '配置完成', failed: '配置未完成',
+  recovering: '备份不完整的工具目录', configuring: '配置中', starting: '已安装 · 服务启动中', completed: '配置完成', failed: '配置未完成',
 };
 
 const useEnvironmentState = create(() => ({
@@ -150,6 +150,7 @@ export function EnvironmentSection() {
       update({ result: updated });
       await qc.invalidateQueries({ queryKey: queryKeys.config });
       await qc.invalidateQueries({ queryKey: queryKeys.localModels });
+      await qc.invalidateQueries({ queryKey: queryKeys.planningModel });
       for (const [id, message] of Object.entries(updated.repair_errors ?? {})) {
         pushToast({ kind: 'error', title: updated.checks.find((item) => item.id === id)?.label ?? '修复失败', detail: message });
       }

@@ -242,13 +242,13 @@ class Workbench:
                 job['paired']['artifacts'] = available_artifacts(self.store.directory(paired['id']), paired)
         return job
 
-    def request(self, path, body=None):
+    def request(self, path, body=None, *, preflight=None):
         if body is None:
-            return self._request(path, body)
+            return self._request(path, body, preflight)
         with self.local_models.lock:
-            return self._request(path, body)
+            return self._request(path, body, preflight)
 
-    def _request(self, path, body):
+    def _request(self, path, body, preflight=None):
         target = urlsplit(path)
         route = target.path
         match = JOB_PATH.fullmatch(route)
@@ -341,6 +341,8 @@ class Workbench:
             if local_model:
                 self.local_models.check_queue(current, local_model)
                 request['local_model'] = local_model
+            if preflight:
+                preflight(current, request, models)
             return self.view(store.create(request, models, images,
                                                    cloud_views=body.get('cloud_views'), operation=operation)), 201
         if match and match[2] in ('retry', 'mark', 'print', 'clone') and not compatible(store.get(match[1])['request']):
@@ -352,6 +354,9 @@ class Workbench:
             current, revision = self.settings_with_revision()
             check_cloud_confirmation(body, job['request'], job['models'], revision)
             self.local_models.check_queue(current, job['models'].get('local_model'))
+            if preflight and job['stage'] in (None, 'plan'):
+                preflight(current, job['request'], job['models'],
+                          saved_plan=bool(file_size(store.directory(job['id']) / 'plan.json')))
             return self.view(store.retry(match[1], body.get('confirm_paid') is True,
                                          activate_import=body.get('activate_import') is True,
                                          cloud_confirmed=body.get('cloud_confirmed') is True, operation=operation)), 200
@@ -425,6 +430,8 @@ class Workbench:
             if local_model:
                 self.local_models.check_queue(current, local_model)
                 request['local_model'] = local_model
+            if preflight:
+                preflight(current, request, models)
             images = {}
             for view, path in request['source_views'].items():
                 image = (directory / path).resolve()

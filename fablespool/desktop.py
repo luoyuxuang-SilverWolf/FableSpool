@@ -242,6 +242,8 @@ class BackgroundOperations:
                              'migration_resume', 'migration_rollback', 'migration_discard', 'select_source') and not (
                 operation == 'workbench' and (route in ('/api/diagnostics', '/api/diagnostics/repair', '/api/cloud-settings/test')
                     or route == '/api/repair/from-job'
+                    or arguments.get('body') is not None and (route == '/api/jobs' or
+                        route.startswith('/api/jobs/') and route.endswith(('/retry', '/clone')))
                     or route.startswith('/api/repair/') and route.endswith(('/analyze', '/apply', '/adopt', '/rollback'))
                     or route.startswith('/api/local-models/') and route.endswith(('/probe', '/smoke')))):
             raise ValueError('此指令不支持后台执行。')
@@ -330,7 +332,7 @@ def serve(handlers, activity=None):
                 workbench_read = operation == 'workbench' and isinstance(arguments, dict) and arguments.get('body') is None
                 polling = workbench_read and (action in (
                     '/api/config', '/api/diagnostics/tool-install', '/api/jobs', '/api/jobs/:parameter',
-                    '/api/local-models', '/api/repair') or action.endswith(('/live', '/progress')))
+                    '/api/local-models', '/api/local-models/planning', '/api/repair') or action.endswith(('/live', '/progress')))
                 if 'error' in reply or not polling:
                     activity.record('operation_finished', operation=action, status='error' if 'error' in reply else 'ok',
                                     error_code=reply.get('error_info', {}).get('code'), elapsed_ms=round(elapsed * 1000))
