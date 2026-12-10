@@ -139,7 +139,7 @@ function StudioShell() {
         </div>
       )}
 
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex flex-1 min-w-0 min-h-0 overflow-hidden">
         {area === 'generate' && <GenerateWorkbench />}
         {area === 'repair' && <RepairWorkbench />}
         {area === 'settings' && <SettingsStudio />}

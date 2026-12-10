@@ -11,7 +11,7 @@
 ![Platform Windows x64](https://img.shields.io/badge/Platform-Windows%20x64-0078D4?style=flat-square)
 [![MIT License](https://img.shields.io/badge/License-MIT-2ea043?style=flat-square)](LICENSE)
 
-[**下载 Windows x64 安装包 (v0.3.6)**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.6/FableSpool_0.3.6_x64-setup.exe) · [**GitHub Release**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/latest) · [**SHA-256 校验清单**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.6/SHA256SUMS.txt) · [**MIT 许可证**](LICENSE) · [**第三方许可说明**](THIRD_PARTY_NOTICES.md)
+[**下载 Windows x64 安装包 (v0.3.7)**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.7/FableSpool_0.3.7_x64-setup.exe) · [**GitHub Release**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/latest) · [**SHA-256 校验清单**](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.7/SHA256SUMS.txt) · [**MIT 许可证**](LICENSE) · [**第三方许可说明**](THIRD_PARTY_NOTICES.md)
 
 <br />
 
@@ -49,9 +49,9 @@ FableSpool 在同一客户端顶部集成 **「模型生成」** 与 **「3D 打
 ## 安装与首次运行
 
 1. **下载并运行安装包**
-   前往 [v0.3.6 Release](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/tag/v0.3.6) 下载 [`FableSpool_0.3.6_x64-setup.exe`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.6/FableSpool_0.3.6_x64-setup.exe)（Windows x64 NSIS 安装包，约 67.8 MiB，内置桌面界面、Python 生产引擎与 CPU 几何运行时）。可对照 [`SHA256SUMS.txt`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.6/SHA256SUMS.txt) 核验安装包 SHA-256。
-2. **关联工具目录并运行环境检测**
-   打开 **「设置 → 内置工具」**，选择已有的 `tools` 目录或使用应用默认目录。按拟使用的模式运行环境检测后，可点击 **「一键配置（按需下载）」** 并行分段下载缺少的官方工具包（支持切换页面保留进度与重启断点续传），也可点击 **「导入安装包」** 选择已下载的官方 Ollama Windows x64 ZIP 或 ComfyUI 便携 7z 自动校验配置。混元权重在「本地模型」中管理，FreeCAD 按需手动配置；需要排查问题时可在 **「设置 → 操作日志」** 导出不含表单内容与密钥的本机日志 ZIP。
+   前往 [v0.3.7 Release](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/tag/v0.3.7) 下载 [`FableSpool_0.3.7_x64-setup.exe`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.7/FableSpool_0.3.7_x64-setup.exe)（Windows x64 NSIS 安装包，约 67.9 MiB，内置桌面界面、Python 生产引擎与 CPU 几何运行时）。可对照 [`SHA256SUMS.txt`](https://github.com/luoyuxuang-SilverWolf/FableSpool/releases/download/v0.3.7/SHA256SUMS.txt) 核验安装包 SHA-256。
+2. **在启动浮窗完成环境检查**
+   客户端每次启动时会检查本地服务、模型和工具，并尝试配置可以自动处理的依赖。Blender 和 FreeCAD 任一就绪即可通过建模工具检查，两者都缺失时优先尝试配置 Blender。检查遇到问题时，可在浮窗中选择工具目录、导入 Ollama 或 ComfyUI 的官方安装包、导出诊断日志并重新检查。进入工作台后，也可在 **「设置 → 内置工具」** 和 **「设置 → 本地模型」** 管理工具和权重。
 3. **离线运行与本地数据存储**
    本地模型权重与外部工具就绪后，本地生成和网格修复流程可**完全断网执行**（仅首次下载权重、主动调用云端 API 及检查更新时需联网）。正式安装版数据目录为 `%LOCALAPPDATA%\app.fablespool.desktop`（默认导出至其下 `exports/`），保存的云端 API 凭据通过当前 Windows 账户 DPAPI 加密。
 
@@ -164,6 +164,7 @@ $env:FABLE_FREECAD = 'C:\path\to\FreeCAD.exe'
 
 ## 验证状态
 
+- [`v0.3.7` 发布说明](docs/release-v0.3.7.md)记录独立启动浮窗、建模工具二选一和同窗故障恢复。通过 149 项后端测试及 6 项前端测试，并验证了 Windows 原生窗口切换和发布包的应用更新签名。
 - [`v0.3.6` 发布说明](docs/release-v0.3.6.md)提供本地规划模型下载与生成前检查，并改进工具启动检测。
 - [`v0.3.5` 发布说明](docs/release-v0.3.5.md)包含重装残留目录修复、Steam Blender 自动识别、操作日志实时预览和按诊断编号导出。
 - [`v0.3.3` 发布说明](docs/release-v0.3.3.md)：新增官方工具原包导入、并行分段下载与重启续传、本机脱敏操作日志导出。通过 123 项后端测试和 4 项前端测试，已在隔离目录实测 Ollama 官方源断点续传、ComfyUI 原包导入、日志导出及最终签名安装包验签。

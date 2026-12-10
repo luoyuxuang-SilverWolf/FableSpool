@@ -203,12 +203,15 @@ def main():
                     raise ValueError(message)
 
                 handlers.update(dict.fromkeys(
-                    ('workbench', 'select_tools', 'select_blender', 'install_tool_archive', 'save_asset', 'export_location', 'configure_export_location',
+                    ('workbench', 'select_tools', 'select_blender', 'select_freecad', 'select_ollama_models',
+                     'install_tool_archive', 'save_asset', 'export_location', 'configure_export_location',
                      'repair_import', 'prepare_update'), unavailable))
             else:
                 session.enter_context(production)
                 handlers.update(workbench=production.request, select_tools=production.select_tools,
                                 select_blender=production.select_blender,
+                                select_freecad=production.select_freecad,
+                                select_ollama_models=production.select_ollama_models,
                                 install_tool_archive=production.install_tool_archive,
                                 save_asset=production.save_asset, open_provider=open_provider,
                                 repair_import=production.repair.add,
@@ -332,7 +335,7 @@ def serve(handlers, activity=None):
                 workbench_read = operation == 'workbench' and isinstance(arguments, dict) and arguments.get('body') is None
                 polling = workbench_read and (action in (
                     '/api/config', '/api/diagnostics/tool-install', '/api/jobs', '/api/jobs/:parameter',
-                    '/api/local-models', '/api/local-models/planning', '/api/repair') or action.endswith(('/live', '/progress')))
+                    '/api/local-models', '/api/local-models/planning', '/api/repair', '/api/startup') or action.endswith(('/live', '/progress')))
                 if 'error' in reply or not polling:
                     activity.record('operation_finished', operation=action, status='error' if 'error' in reply else 'ok',
                                     error_code=reply.get('error_info', {}).get('code'), elapsed_ms=round(elapsed * 1000))

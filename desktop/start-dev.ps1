@@ -26,6 +26,12 @@ $engine = Join-Path $buildDirectory 'engine/fablespool-engine.exe'
 if ($Mode -eq 'build' -or
     !(Test-Path -LiteralPath $application -PathType Leaf) -or
     !(Test-Path -LiteralPath $engine -PathType Leaf)) {
+    $defaultPython = Join-Path $PSScriptRoot '.build/build-python/Scripts/python.exe'
+    $existingPython = Join-Path $PSScriptRoot '.build/release-build-venv/Scripts/python.exe'
+    if (!$env:FABLE_GEOMETRY_BUILD_PYTHON -and !(Test-Path -LiteralPath $defaultPython -PathType Leaf) -and
+        (Test-Path -LiteralPath $existingPython -PathType Leaf)) {
+        $env:FABLE_GEOMETRY_BUILD_PYTHON = $existingPython
+    }
     Push-Location $PSScriptRoot
     try {
         & (Get-Command npm.cmd -ErrorAction Stop).Source run build

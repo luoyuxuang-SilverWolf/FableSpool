@@ -1,6 +1,6 @@
 [package]
 name = "fablespool-desktop"
-version = "0.3.6"
+version = "0.3.7"
 license = "MIT"
 edition = "2021"
 

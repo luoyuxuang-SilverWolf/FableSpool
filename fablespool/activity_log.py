@@ -16,7 +16,7 @@ from .support_diagnostics import CASE_ID, TOOL_OUTPUT, diagnostic_scope, safe_fi
 
 ROUTE_PARTS = set(('api about adopt analyze apply artifacts backup cloud-settings commit config diagnostics export '
                    'exports from-job groups jobs local-models migrate migration models parts pause planning preferences probe '
-                   'providers queue repair retry rollback runtime settings smoke start status test tool-archive tool-install '
+                   'providers queue repair retry rollback runtime settings smoke start startup status test tool-archive tool-install '
                    'live progress zip').split())
 UI_AREAS = {'generate', 'repair', 'settings'}
 UI_SECTIONS = {'providers', 'defaults', 'local', 'tools', 'general', 'updates', 'appearance', 'data', 'archive', 'logs'}
@@ -28,7 +28,7 @@ PREVIEW_BYTES = 64 * 1024
 DIAGNOSTIC_EVENTS = {
     'environment_snapshot', 'diagnostic_check', 'tool_setup', 'tool_preflight', 'tool_transfer',
     'tool_service', 'job_stage', 'job_attempt', 'job_result', 'cloud_stage', 'cloud_request',
-    'repair_run', 'operation_fault', 'planner_pull', 'generation_preflight',
+    'repair_run', 'operation_fault', 'planner_pull', 'generation_preflight', 'startup_check',
 }
 ISO_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})')
 ISSUES = {
@@ -50,6 +50,7 @@ ISSUES = {
     'weights_missing': ('工具缺少模型权重，或权重文件不完整。', '在本地模型页补全并校验权重。'),
     'weights_download_failed': ('模型权重下载未完成。', '在本地模型页检查下载来源并继续。'),
     'planner_model_missing': ('Ollama 缺少规划模型。', '在本地模型页安装规划模型后重试。'),
+    'planner_manifest_permission': ('Ollama 无法访问模型清单。', '在启动浮窗选择可读写的模型文件夹后复检。'),
     'planner_service_unavailable': ('Ollama 未响应。', '在内置工具中配置或启动 Ollama。'),
     'planner_pull_failed': ('Ollama 未能下载规划模型。', '查看本次 HTTP 状态和失败阶段，再重试下载。'),
     'planner_registry_network': ('Ollama 无法稳定连接模型仓库。', '检查网络后重试模型下载。'),
@@ -66,7 +67,7 @@ ISSUES = {
 COMPONENT_LABELS = {
     'environment': '环境检测', 'blender': 'Blender', 'ollama': 'Ollama', 'comfy': 'ComfyUI',
     'freecad': 'FreeCAD', 'generation': '模型生成', 'cloud': '云端生成', 'repair': '打印修复',
-    'weights': '模型权重', 'planner': '本地规划模型',
+    'weights': '模型权重', 'planner': '本地规划模型', 'startup': '启动环境检查',
 }
 
 
@@ -241,6 +242,15 @@ class ActivityLog:
         entries = self.case_entries(files, case_id) if case_id else self.preview(errors_only=True)
         if case_id and not entries:
             raise ValueError('没有找到这次诊断的本机记录。')
+        if case_id:
+            related = dict.fromkeys(row['related_case_id'] for row in entries if 'related_case_id' in row)
+            started = entries[0]['time']
+            for identifier in list(related)[:12]:
+                path = self.case_directory / (identifier + '.jsonl')
+                if identifier != case_id and path.is_file() and not path.is_symlink():
+                    entries.extend(row for row in self.case_entries([(path, path.stat().st_size)], identifier)
+                                   if row['time'] >= started)
+            entries.sort(key=lambda row: row['time'])
         with NamedTemporaryFile(dir=target.parent, prefix='.fablespool-activity-', suffix='.zip', delete=False) as output:
             staging = Path(output.name)
         try:

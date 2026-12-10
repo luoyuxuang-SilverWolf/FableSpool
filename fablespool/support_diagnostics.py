@@ -33,6 +33,8 @@ COUNTER_FIELDS = {
 }
 BOOL_FIELDS = {'retryable', 'port_open', 'remote_known', 'paid_confirmation_required', 'continued', 'recovered'}
 TOOL_OUTPUT = {
+    'planner_manifest_permission': (r'bad manifest[^\r\n]*(?:permission denied|access is denied|拒绝访问)',
+                                    'Ollama 读取模型清单时遇到访问权限错误。'),
     'gpu_out_of_memory': (r'out of memory|cuda oom|hiperroroutofmemory', '运行时报告 GPU 显存不足。'),
     'gpu_driver_mismatch': (r'driver version is insufficient|cuda driver.*(?:old|version)|no nvidia driver',
                             '运行时报告显卡驱动不可用或版本不兼容。'),
@@ -86,7 +88,7 @@ def safe_fields(fields):
             result[key] = value
         elif key == 'operation' and isinstance(value, str) and (TOKEN.fullmatch(value) or ROUTE.fullmatch(value)):
             result[key] = value
-        elif key in ('case_id', 'job_id') and isinstance(value, str) and CASE_ID.fullmatch(value):
+        elif key in ('case_id', 'job_id', 'related_case_id') and isinstance(value, str) and CASE_ID.fullmatch(value):
             result[key] = value
         elif key == 'request_id' and isinstance(value, str) and REQUEST_ID.fullmatch(value):
             result[key] = value

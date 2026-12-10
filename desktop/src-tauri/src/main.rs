@@ -78,6 +78,14 @@ impl Engine {
             .env("TMP", workspace.join("temp"))
             .env("TEMP", workspace.join("temp"))
             .env(
+                "FABLESPOOL_STARTUP_GATE",
+                if app.get_webview_window("main").is_none() {
+                    "1"
+                } else {
+                    "0"
+                },
+            )
+            .env(
                 "FABLESPOOL_APP_VERSION",
                 app.package_info().version.to_string(),
             )
@@ -390,9 +398,7 @@ async fn choose_repair_model(app: AppHandle) -> Result<Option<Value>, Value> {
 #[tauri::command]
 async fn choose_tools(app: AppHandle) -> Result<Option<Value>, Value> {
     run_blocking(move || {
-        let Some(folder) = app
-            .dialog()
-            .file()
+        let Some(folder) = file_picker(&app)
             .set_title("选择本机 tools 文件夹")
             .blocking_pick_folder()
         else {
@@ -409,9 +415,7 @@ async fn choose_tools(app: AppHandle) -> Result<Option<Value>, Value> {
 #[tauri::command]
 async fn choose_tool_archive(app: AppHandle) -> Result<Option<Value>, Value> {
     run_blocking(move || {
-        let Some(file) = app
-            .dialog()
-            .file()
+        let Some(file) = file_picker(&app)
             .set_title("选择 Ollama ZIP 或 ComfyUI 便携 7z")
             .add_filter("官方工具包", &["zip", "7z"])
             .blocking_pick_file()
@@ -469,9 +473,58 @@ async fn export_activity(app: AppHandle, case_id: Option<String>) -> Result<Opti
 }
 
 #[tauri::command]
+async fn export_startup_failure(app: AppHandle, code: Option<String>) -> Result<bool, Value> {
+    run_blocking(move || {
+        let known_code = match code.as_deref() {
+            Some("engine_busy") => "engine_busy",
+            Some("engine_disconnected") => "engine_disconnected",
+            Some("engine_timeout") => "engine_timeout",
+            Some("engine_unavailable") => "engine_unavailable",
+            Some("engine_io") => "engine_io",
+            Some("startup_not_ready") => "startup_not_ready",
+            Some("main_window_failed") => "main_window_failed",
+            _ => "startup_check_failed",
+        };
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let selected = file_picker(&app)
+            .set_title("导出启动日志")
+            .set_file_name(format!("FableSpool-startup-{at}.txt"))
+            .add_filter("启动日志", &["txt"])
+            .blocking_save_file();
+        let Some(selected) = selected else {
+            return Ok(false);
+        };
+        let mut path = selected
+            .into_path()
+            .map_err(|_| ipc_error("export_location_failed", "无法读取日志保存位置。"))?;
+        if path.extension().is_none() {
+            path.set_extension("txt");
+        }
+        if !path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
+            return Err(ipc_error("export_location_failed", "请选择 TXT 日志文件。"));
+        }
+        let report = format!(
+            "FableSpool 启动诊断\n客户端版本 {}\n记录时间（Unix 秒）{at}\n启动检查错误 {known_code}\n启动检查未能从桌面引擎取得诊断记录。\n",
+            app.package_info().version,
+        );
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut file| file.write_all(report.as_bytes()))
+            .map_err(|_| ipc_error("export_location_failed", "无法保存启动日志，请使用新的文件名和可写目录。"))?;
+        Ok(true)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn choose_blender(app: AppHandle, folder: Option<bool>) -> Result<Option<Value>, Value> {
     run_blocking(move || {
-        let picker = app.dialog().file();
+        let picker = file_picker(&app);
         let selected = if folder.unwrap_or(false) {
             picker
                 .set_title("选择 Blender 安装文件夹")
@@ -489,6 +542,25 @@ async fn choose_blender(app: AppHandle, folder: Option<bool>) -> Result<Option<V
             .into_path()
             .map_err(|error| ipc_error("invalid_request", &error.to_string()))?;
         call(&app, "select_blender", json!({ "source": source })).map(Some)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn choose_startup_folder(app: AppHandle, tool: String) -> Result<Option<Value>, Value> {
+    run_blocking(move || {
+        let (title, command) = match tool.as_str() {
+            "freecad" => ("选择 FreeCAD 安装文件夹", "select_freecad"),
+            "ollama_models" => ("选择 Ollama 模型存放文件夹", "select_ollama_models"),
+            _ => return Err(ipc_error("invalid_request", "请选择受支持的目录类型。")),
+        };
+        let Some(folder) = file_picker(&app).set_title(title).blocking_pick_folder() else {
+            return Ok(None);
+        };
+        let source = folder
+            .into_path()
+            .map_err(|_| ipc_error("invalid_request", "无法读取所选目录。"))?;
+        call(&app, command, json!({ "source": source })).map(Some)
     })
     .await
 }
@@ -562,15 +634,26 @@ fn suggested_filename(filename: &str) -> String {
     }
 }
 
+fn file_picker(app: &AppHandle) -> tauri_plugin_dialog::FileDialogBuilder<tauri::Wry> {
+    let picker = app.dialog().file();
+    match app
+        .get_webview_window("startup")
+        .or_else(|| app.get_webview_window("main"))
+    {
+        Some(window) => picker.set_parent(&window),
+        None => picker,
+    }
+}
+
 fn pick_export_destination(
     app: &AppHandle,
     filename: &str,
     bundle: bool,
 ) -> Result<Option<PathBuf>, Value> {
-    let location = call(app, "export_location", json!({}))?;
-    let directory = location["path"]
-        .as_str()
-        .ok_or_else(|| ipc_error("export_location_failed", "无法读取模型保存目录。"))?;
+    let logs = matches!(
+        filename,
+        "FableSpool-diagnostic.zip" | "FableSpool-activity.zip"
+    );
     let suffix = filename
         .rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase());
@@ -590,11 +673,16 @@ fn pick_export_destination(
         filename
     };
     let suggested = suggested_filename(basename);
-    let picker = app
-        .dialog()
-        .file()
-        .set_title("另存模型资产")
-        .set_directory(directory);
+    let picker = file_picker(app);
+    let picker = if logs {
+        picker.set_title("导出日志")
+    } else {
+        let location = call(app, "export_location", json!({}))?;
+        let directory = location["path"]
+            .as_str()
+            .ok_or_else(|| ipc_error("export_location_failed", "无法读取模型保存目录。"))?;
+        picker.set_title("另存模型资产").set_directory(directory)
+    };
     let picker = match format {
         Some((label, extension)) => picker
             .add_filter(label, &[extension])
@@ -748,6 +836,81 @@ async fn export_zip(app: AppHandle, id: String, filename: String) -> Result<Opti
     .await
 }
 
+fn build_window(app: &AppHandle, label: &str) -> tauri::Result<tauri::WebviewWindow> {
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == label)
+        .expect("window configuration");
+    let window = WebviewWindowBuilder::from_config(app, config)?
+        .data_directory(app.state::<Workspace>().0.join("webview"))
+        .on_navigation(|url| {
+            #[cfg(debug_assertions)]
+            if matches!(
+                (url.scheme(), url.host_str()),
+                ("http", Some("localhost" | "127.0.0.1"))
+            ) {
+                return true;
+            }
+            matches!(
+                (url.scheme(), url.host_str()),
+                ("http" | "https", Some("tauri.localhost")) | ("tauri", Some("localhost"))
+            )
+        })
+        .build()?;
+    if label == "startup" {
+        if let Some(monitor) = window.current_monitor()?.or(window.primary_monitor()?) {
+            let area = monitor.work_area();
+            let scale = monitor.scale_factor();
+            let width = (config.width * scale).round().min(area.size.width as f64) as u32;
+            let height = (config.height * scale).round().min(area.size.height as f64) as u32;
+            window.set_size(tauri::PhysicalSize::new(width, height))?;
+            window.set_position(tauri::PhysicalPosition::new(
+                area.position.x + ((area.size.width - width) / 2) as i32,
+                area.position.y + ((area.size.height - height) / 2) as i32,
+            ))?;
+        }
+        window.show()?;
+        window.set_focus()?;
+    }
+    Ok(window)
+}
+
+#[tauri::command]
+async fn finish_startup(app: AppHandle, window: tauri::WebviewWindow) -> Result<(), Value> {
+    if window.label() != "startup" {
+        return Err(ipc_error("invalid_request", "只能在启动窗口完成环境检查。"));
+    }
+    run_blocking(move || {
+        let reply = call(&app, "workbench", json!({ "path": "/api/startup" }))?;
+        if reply["value"]["phase"] != "ready" {
+            return Err(ipc_error("startup_not_ready", "环境尚未通过检查。"));
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let handle = app.clone();
+        app.run_on_main_thread(move || {
+            let result = (|| -> tauri::Result<()> {
+                if handle.get_webview_window("startup").is_none() {
+                    return Ok(());
+                }
+                if handle.get_webview_window("main").is_none() {
+                    build_window(&handle, "main")?;
+                }
+                window.close()
+            })();
+            let _ = sender.send(result);
+        })
+        .map_err(|_| ipc_error("main_window_failed", "无法初始化主窗口，请重新检查。"))?;
+        receiver
+            .recv()
+            .map_err(|_| ipc_error("main_window_failed", "无法初始化主窗口，请重新检查。"))?
+            .map_err(|_| ipc_error("main_window_failed", "无法打开主窗口，请重新检查。"))
+    })
+    .await
+}
+
 fn main() {
     #[cfg(debug_assertions)]
     let workspace = {
@@ -769,7 +932,10 @@ fn main() {
     };
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app
+                .get_webview_window("main")
+                .or_else(|| app.get_webview_window("startup"))
+            {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
@@ -790,28 +956,8 @@ fn main() {
                 })?;
                 path
             };
-            let webview_data = workspace.join("webview");
             app.manage(Workspace(workspace));
-            let window = WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])
-                .and_then(|builder| {
-                    builder
-                        .data_directory(webview_data)
-                        .on_navigation(|url| {
-                            #[cfg(debug_assertions)]
-                            if matches!(
-                                (url.scheme(), url.host_str()),
-                                ("http", Some("localhost" | "127.0.0.1"))
-                            ) {
-                                return true;
-                            }
-                            matches!(
-                                (url.scheme(), url.host_str()),
-                                ("http" | "https", Some("tauri.localhost"))
-                                    | ("tauri", Some("localhost"))
-                            )
-                        })
-                        .build()
-                });
+            let window = build_window(app.handle(), "startup");
             if let Err(error) = window {
                 let message = format!("FableSpool 无法初始化窗口。\n{error}");
                 eprintln!("{message}");
@@ -833,7 +979,10 @@ fn main() {
             record_activity,
             activity_preview,
             export_activity,
+            export_startup_failure,
+            finish_startup,
             choose_blender,
+            choose_startup_folder,
             choose_repair_model,
             migration_source,
             migration_action,

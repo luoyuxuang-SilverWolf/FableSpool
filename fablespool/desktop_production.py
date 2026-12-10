@@ -10,6 +10,7 @@ from copy import copy
 from http.client import HTTPException
 from pathlib import Path
 from threading import Event, Lock, Thread
+from tempfile import TemporaryFile
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
@@ -19,15 +20,16 @@ from .artifacts import MANIFEST, available_artifacts, delivery_checks, file_size
 from .cloud_run import cloud_figurine, cloud_provider
 from .cloud_models import CLOUD_MODELS
 from .cloud_settings import CloudSettings
-from .diagnostics import TOOL_GUIDES, comfy_checks, diagnose, ollama_checks, service_probe, tool_candidates, tool_check
+from .diagnostics import TOOL_GUIDES, cloud_checks, comfy_checks, diagnose, ollama_checks, service_probe, tool_candidates, tool_check
 from .exports import ExportLocation, save_files
 from .jobs import FILE_CLOUD_MODELS, FILE_MODEL_FIELDS, JobStore
 from .model_catalog import LOCAL_CAPABILITIES, needs_comfy
 from .local_task import cancel_comfy, run_local_process
-from .local_services import DESKTOP_COMFY_PORT, OLLAMA_ADDRESS, local_services, managed_service_files
+from .local_services import DESKTOP_COMFY_PORT, OLLAMA_ADDRESS, local_services, managed_service_files, unreadable_model_directory
 from .migration import Migration
 from .model_files import MODEL_FILES
 from .planning_model import PULL_PHASES, PlanningModel
+from .startup_check import StartupCheck
 from .progress import event
 from .repair import REPAIR_FILES, REPAIR_PROJECT, RepairWorkspace
 from .support_diagnostics import active_diagnostics, diagnostic, environment_fields, error_fields, file_evidence
@@ -84,6 +86,8 @@ class DesktopProduction:
         self.migration = Migration(self.store, self.cloud, self.lock)
         self.stop = Event()
         self.planner = PlanningModel(self.activity, self.open_diagnosis, self.ensure_planner_service, self.stop)
+        self.startup = StartupCheck(self)
+        self.startup_gate = os.environ.get('FABLESPOOL_STARTUP_GATE') == '1'
         self.runtime_file = self.store.root / 'runtime-preferences.json'
         self.keep_awake = True
         if self.runtime_file.is_file():
@@ -112,7 +116,7 @@ class DesktopProduction:
         try:
             data = json.loads(self.tool_paths_file.read_text(encoding='utf-8'))
             return {name: path for name, path in data.items()
-                    if name in ('blender', 'freecad') and isinstance(path, str) and Path(path).is_absolute()}
+                    if name in ('blender', 'freecad', 'ollama_models') and isinstance(path, str) and Path(path).is_absolute()}
         except (OSError, ValueError, AttributeError):
             return {}
 
@@ -130,6 +134,9 @@ class DesktopProduction:
         if self.power_worker:
             self.power_worker.start()
         pending = self.pending_tool_downloads()
+        if self.startup_gate:
+            # Startup decides whether a pending Blender download is still needed.
+            pending.pop('blender', None)
         if pending and can_install_tools():
             self.tool_install_progress = {'tool': next(iter(pending)), 'phase': 'checking', 'downloaded': 0, 'total': 0}
             self.repair_environment_lock.acquire()
@@ -179,11 +186,8 @@ class DesktopProduction:
                 raise ValueError('请等待工具安装结束，再更换工具目录。')
             if self.workbench.local_models.busy() or self.planner.busy():
                 raise ValueError('请暂停本地模型下载，再更换工具目录。')
-            with self.store.connection() as db:
-                if db.execute("""SELECT 1 FROM jobs WHERE status IN ('queued', 'running', 'pausing')
-                    AND id NOT IN (SELECT job_id FROM migrated_jobs WHERE held=1)
-                    AND can_execute(request) LIMIT 1""").fetchone():
-                    raise ValueError('请等待当前生产队列结束，再更换工具目录。')
+            if self.jobs_using_tools():
+                raise ValueError('请等待当前生产队列结束，再更换工具目录。')
             try:
                 location = tools.relative_to(self.workspace)
             except ValueError:
@@ -348,6 +352,8 @@ class DesktopProduction:
                 continue
             if name in TOOL_GUIDES:
                 check['guide'] = TOOL_GUIDES[name]
+            elif name in ('workflow', 'comfy_model'):
+                check['guide'] = TOOL_GUIDES['comfy']
             if name in ('blender', 'freecad'):
                 candidates = [str(path) for path in tool_candidates(name, settings.tools)
                               if str(path) != getattr(settings, name)]
@@ -363,7 +369,11 @@ class DesktopProduction:
                 progress = self.planner.progress(settings)
                 if progress.get('phase') in PULL_PHASES:
                     check.update(status='starting', message='正在下载或校验规划模型。', model_download=name,
-                                 downloaded=progress.get('downloaded'), total=progress.get('total'))
+                                 downloaded=progress.get('downloaded'), total=progress.get('total'), step=progress['phase'])
+                elif (launch := self.launches.get('ollama')) and launch[0].poll() is None and (
+                        'planner_manifest_permission' in file_evidence(self.service_log('ollama'), launch[2])):
+                    check.update(error_code='planner_manifest_permission',
+                                 message='Ollama 无法读取模型清单。请选择当前账户可访问的模型文件夹，然后重新检查。')
                 else:
                     check['repair_action'] = name
                     if progress.get('phase') == 'failed':
@@ -448,7 +458,7 @@ class DesktopProduction:
             checks.append(item)
         if state in ('downloading', 'verifying', 'pausing'):
             item.update(status='starting', message='正在下载或校验模型权重。', model_download=identifier,
-                        downloaded=model['current_bytes'], total=model['total_bytes'])
+                        downloaded=model['current_bytes'], total=model['total_bytes'], step=state)
         elif state == 'ready' and not model.get('error'):
             if 'status' not in item:
                 item.update(status='ready', message='已找到 {} 权重文件。'.format(model['label']))
@@ -464,6 +474,37 @@ class DesktopProduction:
 
     def environment(self, mode, kind, cloud_model=None, local_model=None):
         return self.describe_diagnostics(diagnose(self.cloud.effective(), mode, kind, cloud_model, local_model), local_model)
+
+    def startup_environment(self, target, progress):
+        mode, kind, cloud_model, local_model = target
+        settings = self.cloud.effective()
+        runtime = settings.geometry_python.is_file()
+        runtime_check = {'id': 'geometry_runtime', 'label': '本地几何运行环境',
+                         'status': 'ready' if runtime else 'missing_dependency',
+                         'error_code': None if runtime else 'geometry_runtime_missing',
+                         'message': '已找到几何处理组件。' if runtime else
+                         '缺少本地几何处理组件。请重新构建预览或重新安装完整客户端。'}
+
+        def modeling_tools():
+            blender = tool_check('Blender', settings.blender, 'FABLE_BLENDER')
+            if blender['status'] == 'ready':
+                return [blender]
+            freecad = tool_check('FreeCAD', settings.freecad, 'FABLE_FREECAD')
+            return [freecad] if freecad['status'] == 'ready' else [blender, freecad]
+
+        groups = [
+            ('Ollama 和本地规划模型', lambda: ollama_checks(settings)),
+            ('ComfyUI 和本地几何模型', lambda: comfy_checks(settings, local_model or settings.default_local_model)),
+            ('Blender 或 FreeCAD', modeling_tools),
+            ('本地几何运行环境', lambda: [runtime_check]),
+        ]
+        if mode == 'cloud_api':
+            groups.append(('默认云服务配置', lambda: cloud_checks(settings, kind, cloud_model)))
+        result = {'mode': 'local', 'kind': 'figurine', 'checks': []}
+        for index, (label, inspect) in enumerate(groups):
+            progress('正在检查 ' + label, index, len(groups))
+            result['checks'].extend(inspect())
+        return self.describe_diagnostics(result, local_model)
 
     def repair_tool(self, name, requested=None):
         with self.lock:
@@ -483,9 +524,10 @@ class DesktopProduction:
         raise ValueError('未找到可以启动的工具。请选择正确的 tools 目录或查看安装说明。')
 
     def save_tool_path(self, name, path):
-        status = tool_check(name, str(path), '')
-        if status['status'] != 'ready':
-            raise ValueError(status['message'])
+        if name != 'ollama_models':
+            status = tool_check(name, str(path), '')
+            if status['status'] != 'ready':
+                raise ValueError(status['message'])
         write_json(self.tool_paths_file, {**self.tool_paths(), name: str(path)})
         with self.cloud.lock:
             updated = copy(self.cloud.base)
@@ -521,6 +563,48 @@ class DesktopProduction:
         with self.lock:
             self.save_tool_path('blender', path)
         return {'path': str(path)}
+
+    def select_freecad(self, source):
+        folder = Path(source)
+        path = next((file for file in (folder / 'bin/FreeCAD.exe', folder / 'FreeCAD.exe') if file.is_file()), None)
+        if path is None:
+            raise ApiError('所选文件夹中找不到 FreeCAD.exe。请选择 FreeCAD 安装文件夹。', 'tool_missing')
+        with self.lock:
+            self.save_tool_path('freecad', path.resolve(strict=True))
+        return {'path': str(path)}
+
+    def jobs_using_tools(self):
+        return (not self.startup_gate or self.startup.ready.is_set()) and self.store.has_active()
+
+    def select_ollama_models(self, source):
+        try:
+            folder = Path(source).resolve(strict=True)
+            with TemporaryFile(dir=folder):
+                pass
+        except OSError:
+            raise ApiError('所选目录不可写。请选择当前账户可以读写的模型文件夹。', 'tool_permission_denied') from None
+        if inaccessible := unreadable_model_directory(folder):
+            raise ApiError('Ollama 无法读取目录 {}。请选择各级上级目录均可读取的模型路径。'.format(inaccessible),
+                           'planner_manifest_permission')
+        with self.lock, self.service_lock:
+            if self.planner.busy() or self.install_tools_lock.locked() or self.jobs_using_tools():
+                raise ApiError('请等待下载或生成任务结束，再更换模型文件夹。', 'tool_busy')
+            launch = self.launches.get('ollama')
+            if not launch or launch[0].poll() is not None:
+                service, _ = service_probe(self.cloud.base, 'ollama', timeout=1)
+                if service['status'] != 'unreachable':
+                    raise ApiError('Ollama 由系统或其他程序启动。请先退出该 Ollama 服务，再选择模型文件夹。', 'tool_busy')
+            self.save_tool_path('ollama_models', folder)
+            if launch and launch[0].poll() is None:
+                launch[0].terminate()
+                try:
+                    launch[0].wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    raise ApiError('模型目录已保存，正在等待 Ollama 退出。请稍后重新检查。', 'tool_busy') from None
+            self.launches.pop('ollama', None)
+            self.activity.record_diagnostic('tool_setup', tool='ollama', component='ollama', phase='configuring',
+                                            status='completed', source='manual')
+        return {'path': str(folder)}
 
     def pending_tool_downloads(self):
         try:
@@ -582,7 +666,7 @@ class DesktopProduction:
                 if previous.get('phase') != phase or previous.get('diagnostic_id') != case_id:
                     diagnostic('tool_setup', tool=name, phase=phase, downloaded=downloaded, total=total, source=source)
                 self.tool_install_progress = {'tool': name, 'phase': phase, 'downloaded': downloaded, 'total': total,
-                                              'diagnostic_id': case_id}
+                                              'diagnostic_id': case_id, 'source': source}
 
             with self.activity.scoped(case_id, name, tool=name, source=source):
                 try:
@@ -613,7 +697,8 @@ class DesktopProduction:
                         'transfer_interrupted' if last['phase'] == 'downloading' else 'tool_config_failed')
                     diagnostic('tool_setup', phase='failed', status='failed', previous_phase=last['phase'],
                                downloaded=last['downloaded'], total=last['total'], **evidence)
-                    self.tool_install_progress = {**last, 'phase': 'failed', 'error': message}
+                    self.tool_install_progress = {**last, 'phase': 'failed', 'error': message,
+                                                  'error_code': evidence['error_code']}
                     raise ApiError(message, evidence['error_code'], details={'diagnostic_id': case_id}) from None
         finally:
             self.install_tools_lock.release()
@@ -667,9 +752,15 @@ class DesktopProduction:
 
     def make_worker(self, lane):
         local_controls = {'execute_local': run_local_process, 'finish_pause': self.finish_pause} if lane == 'local' else {}
-        return Thread(target=process_jobs, args=(self.store, self.cloud.base, self.stop, self.cloud),
-                      kwargs={'lane': lane, 'prepare': self.prepare_job, 'lock': self.lock,
-                              'trace': self.trace_job, **local_controls}, daemon=True)
+
+        def run():
+            if self.startup_gate:
+                while not self.stop.is_set() and not self.startup.ready.wait(.25):
+                    pass
+            process_jobs(self.store, self.cloud.base, self.stop, self.cloud, lane=lane, prepare=self.prepare_job,
+                         lock=self.lock, trace=self.trace_job, **local_controls)
+
+        return Thread(target=run, daemon=True)
 
     @contextmanager
     def trace_job(self, job, lane):
@@ -734,7 +825,7 @@ class DesktopProduction:
     def prepare_update(self):
         with self.lock, self.workbench.local_models.lock, self.store.connection() as db:
             running = db.execute("SELECT 1 FROM jobs WHERE status IN ('running', 'pausing') AND can_execute(request) LIMIT 1").fetchone()
-            if running or self.repair_environment_lock.locked() or self.repair.lock.locked() or self.workbench.local_models.busy() or self.planner.busy() or (
+            if running or self.startup.busy() or self.repair_environment_lock.locked() or self.repair.lock.locked() or self.workbench.local_models.busy() or self.planner.busy() or (
                     self.migration.thread and self.migration.thread.is_alive()):
                 raise ApiError('生成、修复、迁移、工具配置或模型下载正在运行。请等操作结束再开始更新。', 'update_workspace_busy', 409)
             backup_dir = self.store.root / '.update-backups'
@@ -815,6 +906,9 @@ class DesktopProduction:
                 else:
                     value = self.repair.change(identifier, action, body)
                 return {'value': value, 'assets': {}}
+        if target.path == '/api/startup':
+            value = self.startup.status() if body is None else self.startup.begin(body)
+            return {'value': value, 'assets': {}}
         if target.path == '/api/diagnostics/tool-install' and body is None:
             return {'value': self.install_status(), 'assets': {}}
         if target.path == '/api/local-models/planning':

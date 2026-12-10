@@ -20,6 +20,30 @@ OLLAMA_ADDRESS = 'http://127.0.0.1:11434'
 COMFY_PORTS = {'http://127.0.0.1:{}'.format(port): port for port in (8188, DESKTOP_COMFY_PORT)}
 
 
+def unreadable_model_directory(folder):
+    """Check the directory handles Ollama needs when resolving model manifests on Windows."""
+    if os.name != 'nt':
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    open_directory = kernel.CreateFileW
+    open_directory.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                               wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    open_directory.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes = (wintypes.HANDLE,)
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    for directory in (*reversed(folder.parents[:-1]), folder):
+        handle = open_directory(str(directory), 0x80000000, 7, None, 3, 0x02000000, None)
+        if handle == invalid_handle:
+            return directory
+        close(handle)
+    return None
+
+
 def managed_service_files(settings, name):
     tools = settings.tools
     managed = tools / RUNTIME_DIR / name
@@ -76,8 +100,9 @@ def local_services(settings, logs=None, *, planning=True, geometry=True):
         if planning and settings.ollama == OLLAMA_ADDRESS:
             executable, = managed_service_files(settings, 'ollama')
             overrides = {'OLLAMA_HOST': '127.0.0.1:11434', 'OLLAMA_NO_CLOUD': '1'}
-            models = tools / 'ollama/models'
-            if models.is_dir() or executable.is_relative_to(tools):
+            configured = getattr(settings, 'ollama_models', None)
+            models = Path(configured) if configured else tools / 'ollama/models'
+            if configured or models.is_dir() or executable.is_relative_to(tools):
                 overrides['OLLAMA_MODELS'] = str(models)
             processes.append(start_local_service(
                 executable, ['serve'], executable.parent, 11434, logs / 'ollama.log', overrides))

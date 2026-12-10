@@ -1,0 +1,171 @@
+:root[data-window="startup"],
+:root[data-window="startup"] body,
+:root[data-window="startup"] #root {
+  background: transparent;
+  color-scheme: light;
+}
+
+.startup-splash {
+  --startup-ink: #30271f;
+  --startup-muted: #594b40;
+  --startup-paper: #fff8eb;
+  --startup-line: rgb(79 58 42 / 27%);
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  isolation: isolate;
+  overflow: hidden;
+  text-align: center;
+  color: var(--startup-ink);
+  font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", sans-serif;
+  animation: startup-appear 520ms ease-out both;
+}
+
+.startup-splash:focus,
+.startup-splash__recovery:focus { outline: none; }
+
+.startup-splash__light {
+  position: absolute;
+  z-index: -1;
+  inset: 4% 5% 6%;
+  pointer-events: none;
+  filter: blur(clamp(15px, 3vw, 43px));
+  animation: startup-light 9s ease-in-out infinite alternate;
+}
+
+.startup-splash__light::before,
+.startup-splash__light::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.startup-splash__light::before {
+  background:
+    radial-gradient(ellipse 38% 35% at 41% 38%, #fff8e9 7%, #eee1cf 43%, #e1d0bc90 74%, transparent 100%),
+    radial-gradient(ellipse 34% 46% at 66% 60%, #f1e4d3 18%, #dfc8b5 53%, #c7a58d6b 78%, transparent 100%),
+    radial-gradient(ellipse 42% 30% at 36% 64%, #dfc2a7 0%, #bc967f9c 63%, transparent 100%),
+    radial-gradient(ellipse 37% 31% at 65% 35%, #f4dbc2 8%, #d1b4a08c 60%, transparent 100%);
+  transform: rotate(-6deg);
+}
+
+.startup-splash__light::after {
+  background:
+    radial-gradient(ellipse 31% 22% at 34% 37%, #fffaf0dc 4%, #faf0e07d 58%, transparent 100%),
+    radial-gradient(ellipse 27% 31% at 66% 67%, #fff9ecdc 0%, #f5e9d97d 62%, transparent 100%);
+  transform: rotate(-13deg);
+}
+
+.startup-splash__content {
+  display: grid;
+  justify-items: center;
+  width: min(calc(100% - 32px), 540px);
+  max-height: calc(100% - 30px);
+  padding: 12px 10px 16px;
+  overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #967b64 transparent;
+}
+
+.startup-splash__wordmark {
+  margin: 0 0 clamp(24px, 5.2vh, 46px);
+  font-family: "IBM Plex Sans", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  font-size: clamp(34px, 4vw, 48px);
+  line-height: 1.08;
+  font-weight: 560;
+  letter-spacing: -.045em;
+}
+
+.startup-splash__status { max-width: 390px; min-width: 0; }
+.startup-splash__status h2 {
+  margin: 0;
+  font-size: clamp(19px, 2vw, 27px);
+  font-weight: 400;
+  line-height: 1.35;
+  letter-spacing: .012em;
+  text-wrap: balance;
+}
+.startup-splash__status p {
+  margin: 9px 0 0;
+  color: var(--startup-muted);
+  font-size: 13px;
+  line-height: 1.65;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+
+.startup-splash__progress { width: min(100%, 252px); margin-top: clamp(17px, 3vh, 29px); }
+.startup-splash__track { height: 4px; overflow: hidden; border-radius: 10px; background: var(--startup-line); }
+.startup-splash__bar {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: #4a392c;
+  transform: scaleX(var(--startup-progress, 0));
+  transform-origin: left;
+  transition: transform 220ms ease;
+}
+.startup-splash__bar[data-indeterminate="true"] { width: 29%; animation: startup-progress 1.8s ease-in-out infinite; }
+.startup-splash__progress-text {
+  display: flex;
+  justify-content: space-between;
+  margin-top: 8px;
+  color: var(--startup-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.startup-splash__progress-text:empty { margin: 0; }
+
+.startup-splash[data-phase="failed"] .startup-splash__wordmark,
+.startup-splash[data-manual="true"] .startup-splash__wordmark { margin-bottom: 19px; font-size: clamp(28px, 3vw, 37px); }
+.startup-splash[data-phase="failed"] .startup-splash__progress,
+.startup-splash[data-manual="true"] .startup-splash__progress { margin-top: 15px; }
+.startup-splash__recovery { display: grid; gap: 10px; max-width: 100%; margin-top: 21px; }
+.startup-splash__recovery p { margin: 0; color: var(--startup-muted); font-size: 12px; overflow-wrap: anywhere; }
+.startup-splash__actions, .startup-splash__form { display: flex; justify-content: center; flex-wrap: wrap; gap: 7px; }
+.startup-splash__guides { margin-top: 7px; }
+.startup-splash__form input { width: 138px; min-width: 0; }
+.startup-splash__form input, .startup-splash__form select, .startup-splash__recovery button {
+  min-height: 34px;
+  padding: 6px 11px;
+  border: 1px solid var(--startup-line);
+  border-radius: 7px;
+  color: inherit;
+  background: rgb(255 248 235 / 63%);
+  font-size: 12px;
+}
+.startup-splash__recovery button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+}
+.startup-splash__recovery button[data-primary] { background: #352a21; color: var(--startup-paper); }
+.startup-splash__recovery button:hover:not(:disabled) { background: var(--startup-paper); }
+.startup-splash__recovery button[data-primary]:hover:not(:disabled) { background: #503e30; }
+.startup-splash__recovery button:disabled { opacity: .58; cursor: wait; }
+.startup-splash button:focus-visible, .startup-splash input:focus-visible, .startup-splash select:focus-visible {
+  outline: 2px solid #735036;
+  outline-offset: 2px;
+}
+.startup-splash[data-phase="ready"] { animation: startup-appear 140ms ease-in reverse both; }
+
+@keyframes startup-appear { from { opacity: 0; } to { opacity: 1; } }
+@keyframes startup-light {
+  from { transform: translate(-.7%, -.5%) scale(.985); }
+  to { transform: translate(.65%, .6%) scale(1.012); }
+}
+@keyframes startup-progress { from { transform: translateX(-100%); } to { transform: translateX(350%); } }
+
+@media (max-height: 440px) {
+  .startup-splash__light { inset: -19% -10%; }
+  .startup-splash__content { padding-inline: 3px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .startup-splash, .startup-splash[data-phase="ready"],
+  .startup-splash__light, .startup-splash__bar { animation: none; transition: none; }
+  .startup-splash__bar[data-indeterminate="true"] { animation: none; transform: translateX(122%); }
+}

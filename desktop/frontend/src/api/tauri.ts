@@ -15,6 +15,7 @@ interface TauriCore {
 }
 
 interface TauriWindowHandle {
+  readonly label: string;
   minimize(): Promise<void>;
   toggleMaximize(): Promise<void>;
   close(): Promise<void>;
@@ -35,6 +36,10 @@ declare global {
   interface Window {
     __TAURI__?: GlobalTauri;
   }
+}
+
+export function isStartupWindow() {
+  return window.__TAURI__?.window?.getCurrentWindow().label === 'startup';
 }
 
 export class AppError extends Error {
@@ -341,6 +346,18 @@ export const desktopCommands = {
   async exportActivity(caseId?: string): Promise<{ files: number } | null> {
     const reply = await invokeTauri<OperationStartReply | null>('export_activity', { caseId });
     return reply?.operation_id ? await waitForEngineOperation(reply.operation_id) : null;
+  },
+
+  exportStartupFailure(code?: string): Promise<boolean> {
+    return invokeTauri<boolean>('export_startup_failure', { code });
+  },
+
+  finishStartup(): Promise<void> {
+    return invokeTauri('finish_startup');
+  },
+
+  chooseStartupFolder(tool: 'freecad' | 'ollama_models'): Promise<{ path: string } | null> {
+    return invokeTauri('choose_startup_folder', { tool });
   },
 
   async chooseBlender(folder = false) {

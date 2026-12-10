@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "FableSpool",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "identifier": "app.fablespool.desktop",
   "build": {
     "beforeDevCommand": "npm run prepare:desktop",
@@ -11,6 +11,23 @@
   "app": {
     "withGlobalTauri": true,
     "windows": [
+      {
+        "label": "startup",
+        "title": "FableSpool · 启动检查",
+        "create": false,
+        "visible": false,
+        "center": true,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "resizable": false,
+        "maximizable": false,
+        "alwaysOnTop": true,
+        "zoomHotkeysEnabled": false,
+        "dragDropEnabled": false,
+        "width": 1360,
+        "height": 860
+      },
       {
         "label": "main",
         "title": "FableSpool Studio · 3D 模型生成与打印修复",

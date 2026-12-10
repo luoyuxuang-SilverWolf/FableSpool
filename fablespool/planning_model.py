@@ -196,7 +196,7 @@ class PlanningModel:
 
     @staticmethod
     def key(settings):
-        return settings.ollama, settings.ollama_model, settings.tools
+        return settings.ollama, settings.ollama_model, settings.tools, getattr(settings, 'ollama_models', None)
 
     def progress(self, settings):
         with self.lock:
